@@ -36,6 +36,7 @@ func main() {
 	verboseEvents := flag.Bool("verbose-events", false, "Milestone 6: log a detailed FeatureVector-included line every tick an event is active, in addition to the concise Explain() summary")
 	learningTicks := flag.Int("learning-ticks", 0, "Milestone 6: number of initial ticks during which unrecognized shapes are captured as baseline patterns instead of flagged as novel_pattern (0 = no learning phase)")
 	memorySuppress := flag.Bool("memory-suppress", false, "Milestone 7: enable memory-influenced DangerScore suppression — familiar event patterns get a bounded discount (up to 40%)")
+	world := flag.Bool("world", false, "Milestone 8 / Objective 10: maintain a local knowledge graph (reachability, trust, correlated segments) and log advisories with -picture-interval")
 
 	flag.Parse()
 
@@ -89,6 +90,19 @@ func main() {
 
 		a.WithNetwork(comm, peerList, *heartbeat)
 		log.Printf("[%s] networking enabled: listening on %s, peers=%v", *id, *listen, peerList)
+	}
+
+	// Milestone 8 is attached AFTER networking on purpose: the graph
+	// itself works either way (see WithWorldModel), but warning about the
+	// combination that produces an empty graph is worth more than the
+	// symmetry of grouping this with the other opt-ins above.
+	if *world {
+		a.WithWorldModel()
+		if *listen == "" {
+			log.Printf("[%s] world model enabled, but networking is off — the graph will stay empty (pass -listen/-peers)", *id)
+		} else {
+			log.Printf("[%s] world model enabled (Objective 10: local knowledge graph)", *id)
+		}
 	}
 
 	a.Run(ctx)

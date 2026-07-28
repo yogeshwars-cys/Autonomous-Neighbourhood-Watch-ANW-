@@ -24,6 +24,17 @@ type Neighbor struct {
 	// has no way to tell the two apart, and doesn't need to).
 	ActiveEventType       string
 	ActiveEventConfidence float64
+
+	// Affordances (Milestone 8, Phase 0) is a bitpacked summary of what
+	// this peer currently OFFERS — four O(1) cues derived from the
+	// fields above plus this agent's own trust score and staleness
+	// clock. Deliberately NOT set by Update: Update replaces the whole
+	// Neighbor on every heartbeat, so the flags are recomputed
+	// immediately afterwards by Agent.refreshAffordances (affordance.go),
+	// which is the one place that has access to the trust table and the
+	// stale threshold. Zero means "nothing known yet," never "nothing
+	// available" — see affordance.go's open-world note.
+	Affordances AffordanceFlags
 }
 
 // NeighborList is local knowledge about peers — never a global view of

@@ -83,6 +83,17 @@ type Agent struct {
 	// the next outgoing heartbeat, then refilled as new digests arrive.
 	relayQueue []EpisodeDigest
 
+	// World (Milestone 8 / Objective 10) is this agent's local knowledge
+	// graph — bounded, confidence-and-provenance-aware, never merged
+	// with anyone else's. Nil by default, exactly like Communicator,
+	// Adaptive and Detector: an agent that never calls WithWorldModel()
+	// behaves identically to Milestones 1-7. Note the tier discipline
+	// this nil-ness enforces — an agent with World == nil still has
+	// Neighbor.Affordances, and one with Communicator == nil still has
+	// State. A cheaper tier never blocks on a more expensive one being
+	// present. See world.go.
+	World *WorldModel
+
 	// PictureInterval, if non-zero, makes Run() periodically log
 	// NetworkPicture() — useful for simulation harnesses observing
 	// long-run emergent behavior (Milestone 5 Extended) without instrumenting
@@ -176,6 +187,24 @@ func (a *Agent) WithLearningPhase(ticks int) *Agent {
 func (a *Agent) WithMemorySuppress() *Agent {
 	a.State.MemorySuppressEnabled = true
 	a.State.LongTerm = a.LongTerm
+	return a
+}
+
+// WithWorldModel (Milestone 8 / Objective 10) opts this agent into
+// maintaining a local knowledge graph and returns it for chaining,
+// matching the same additive pattern as WithNetwork / WithEvents /
+// WithMemorySuppress.
+//
+// Unlike WithEvents, this is only USEFUL with networking attached —
+// every relationship the graph can hold is about a peer, and an agent
+// with no peers will simply keep an empty graph. It is deliberately not
+// an error to call it first, or alone: ordering requirements between
+// optional capabilities would be exactly the kind of hidden coupling
+// this codebase's chainable-builder style exists to avoid. Facts start
+// arriving the moment WithNetwork is also in effect and the first
+// heartbeat lands.
+func (a *Agent) WithWorldModel() *Agent {
+	a.World = NewWorldModel(EntityID(a.State.ID))
 	return a
 }
 
@@ -280,10 +309,19 @@ func (a *Agent) Run(ctx context.Context) {
 }
 
 func (a *Agent) checkNeighborLiveness() {
+	now := time.Now()
 	dead := a.Neighbors.DeadPeers(a.StaleThreshold)
 	deadMap := make(map[string]bool)
 	for _, id := range dead {
 		deadMap[id] = true
+
+		// Milestone 8: staleness invalidates the affordance bits — every
+		// one of them was derived from a heartbeat that is now too old to
+		// stand behind. Recomputing (rather than zeroing) is what keeps
+		// Reachable and the rest in agreement with the same threshold
+		// IsAlive uses.
+		a.refreshAffordances(id, now)
+
 		if !a.lastKnownDead[id] {
 			lastSeenStr := "never"
 			if nb, ok := a.Neighbors.Get(id); ok {
@@ -291,6 +329,22 @@ func (a *Agent) checkNeighborLiveness() {
 			}
 			log.Printf("[%s] ☠ peer %s is UNREACHABLE (last seen %s)", a.State.ID, id, lastSeenStr)
 			a.lastKnownDead[id] = true
+
+			// Withdraw the DIRECT reachability claim. Under open-world
+			// construction this is not asserting the peer is unreachable —
+			// removing a fact returns this agent to "I don't know," which
+			// is exactly right: the socket-level evidence that justified
+			// Confidence 1.0 has expired. Deliberately narrow: facts other
+			// peers GOSSIPED about this one are left alone, because a peer
+			// this agent can no longer reach may still be perfectly
+			// reachable from somewhere else, and quietly deleting those
+			// claims would be this agent overstating what its own silence
+			// proves. Waiting for Decay instead would leave a
+			// Confidence-1.0 "reachable" fact standing for roughly three
+			// minutes after the peer was declared dead.
+			if a.World != nil {
+				a.World.Forget(EntityID(a.State.ID), EntityID(id), RelReachableVia)
+			}
 		}
 	}
 
@@ -299,6 +353,7 @@ func (a *Agent) checkNeighborLiveness() {
 		if !deadMap[id] {
 			log.Printf("[%s] ✓ peer %s has RECOVERED", a.State.ID, id)
 			delete(a.lastKnownDead, id)
+			a.refreshAffordances(id, now)
 		}
 	}
 }
@@ -356,6 +411,25 @@ func (a *Agent) broadcastHeartbeat() {
 // that remains Objective 4 (Cooperation), not yet built.
 func (a *Agent) receiveHeartbeat(hb Heartbeat) {
 	a.Neighbors.Update(hb)
+
+	// Milestone 8, Phase 0: Update above replaced the whole Neighbor
+	// struct, so the affordance bits have to be recomputed now rather
+	// than left on the discarded value.
+	now := time.Now()
+	a.refreshAffordances(hb.ID, now)
+
+	// Milestone 8, Phase 1: read the SAME bytes a second way. Nothing
+	// below adds to the wire format — reachability comes out of the
+	// sender's identity and its existing KnownPeers gossip (see
+	// WorldModel.ObserveHeartbeat), and the correlation sighting comes
+	// out of the TIMING of a Status broadcast that Milestone 2 already
+	// sends for an entirely different reason (see correlation.go).
+	if a.World != nil && hb.ID != a.State.ID {
+		a.World.ObserveHeartbeat(hb, now)
+		if nb, ok := a.Neighbors.Get(hb.ID); ok && nb.Affordances.HasAny(Alerted|ActiveEvent) {
+			a.World.Correlation().Note(EntityID(hb.ID), now)
+		}
+	}
 
 	if hb.SourceAddr != "" && hb.ID != a.State.ID {
 		if isNew := a.AddressBook.Add(hb.ID, hb.SourceAddr); isNew {
@@ -441,6 +515,12 @@ func (a *Agent) cooperate() {
 	// this tick's fresh signals (if any) reinforce it further below.
 	a.Trust.DecayStale(time.Now())
 
+	// Milestone 8: the world model refreshes on the SAME cadence
+	// DecayStale already runs at, and before the early return below — a
+	// graph still holding facts about peers that have all gone silent
+	// must keep decaying them, not freeze at whatever it last believed.
+	a.updateWorld(time.Now())
+
 	all := a.Neighbors.All()
 	if len(all) == 0 {
 		return // no neighbors yet — nothing to cooperate with
@@ -474,6 +554,33 @@ func (a *Agent) cooperate() {
 	// changes this agent's behavior, closing the gap that existed since
 	// Milestone 2.
 	a.State.updateStatusFromCooperative()
+}
+
+// updateWorld runs one maintenance cycle over the knowledge graph. The
+// ORDER of the three steps is the design decision here, not an accident
+// of how they were written:
+//
+//  1. Decay first, so stale beliefs are weakened and forgotten BEFORE
+//     anything is derived from them. Inferring off a fact that was about
+//     to be dropped would launder a dead belief into a fresh-looking
+//     conclusion.
+//  2. SyncTrust second, so the RelTrusts mirror reflects the trust
+//     table as of THIS cycle — including any decay DecayStale just
+//     applied to it — rather than lagging a cycle behind. It also
+//     re-asserts anything step 1 legitimately dropped, which is why a
+//     trust fact never disappears merely because a cycle went by.
+//  3. Infer last, over the fact set the first two steps just settled.
+//
+// Every step is bounded independent of network size; see inference.go.
+func (a *Agent) updateWorld(now time.Time) {
+	if a.World == nil {
+		return
+	}
+	a.World.Decay(now)
+	if a.Trust != nil {
+		a.World.SyncTrust(a.Trust.Snapshot(), now)
+	}
+	a.World.Infer(now)
 }
 
 // ── Objective 7: episodic memory integration ────────────────────────
@@ -636,8 +743,7 @@ func (a *Agent) NetworkPicture() string {
 	fmt.Fprintf(&b, "  own memory: %s\n", a.Memory.Summary(time.Now()))
 
 	if len(a.PeerEvents) == 0 {
-		b.WriteString("  no peer events heard yet")
-		return b.String()
+		b.WriteString("  no peer events heard yet\n")
 	}
 
 	for peerID, events := range a.PeerEvents {
@@ -649,5 +755,21 @@ func (a *Agent) NetworkPicture() string {
 		fmt.Fprintf(&b, "  %s: %d event(s) heard, most recent=%s (danger=%.3f, hops=%d)%s\n",
 			peerID, len(events), last.Kind, last.DangerScore, last.Hops, trace)
 	}
+
+	// Milestone 8: the graph and the recommendations it feeds, appended
+	// here rather than logged on a timer of their own. NetworkPicture is
+	// already this codebase's one "what does this agent currently
+	// believe" surface, and giving the world model a second, parallel
+	// reporting channel would mean two places to look for one answer.
+	// Omitted entirely for an agent that never called WithWorldModel, so
+	// Milestone 1-7 output is byte-for-byte unchanged.
+	if a.World != nil {
+		now := time.Now()
+		for _, line := range strings.Split(a.World.Summary(now), "\n") {
+			fmt.Fprintf(&b, "  %s\n", line)
+		}
+		fmt.Fprintf(&b, "%s\n", a.AdvisorySummary())
+	}
+
 	return strings.TrimRight(b.String(), "\n")
 }

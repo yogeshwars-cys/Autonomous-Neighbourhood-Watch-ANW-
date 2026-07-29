@@ -54,6 +54,28 @@ type Heartbeat struct {
 	// produced it.
 	ActiveEvent *EventSummary `json:"active_event,omitempty"`
 
+	// CorroborationRequests / Corroborations (Milestone 9) carry the
+	// only peer-touching action in the planner's ladder. Piggybacked
+	// here rather than given their own message type, paying the same
+	// tradeoff KnownPeers named in Milestone 3 for a fourth time: a
+	// slightly larger packet, in exchange for not maintaining a second
+	// delivery path with its own retry, ordering and liveness
+	// semantics.
+	//
+	// Both are omitempty, so an agent with nothing to ask and nothing
+	// to answer puts exactly the Milestone 8 bytes on the wire.
+	//
+	// A REQUEST IS NOT A COMMAND. Nothing obliges a recipient to
+	// populate Corroborations in response, and nothing in this codebase
+	// penalizes a peer that never does — see corroboration.go's header
+	// and invariant 2.
+	CorroborationRequests []EntityID `json:"corroboration_requests,omitempty"`
+
+	// Corroborations are conclusion-only, matching the boundary
+	// Milestone 2 drew for Status/DangerScore: a responder shares what
+	// it CONCLUDED about an entity, never the facts it concluded from.
+	Corroborations []Corroboration `json:"corroborations,omitempty"`
+
 	// SourceAddr is the UDP address a packet actually arrived from. It
 	// is set locally by Listen() after receipt and is never part of the
 	// wire format (json:"-"). This is deliberate: an agent's reachable

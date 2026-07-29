@@ -94,6 +94,38 @@ type Agent struct {
 	// present. See world.go.
 	World *WorldModel
 
+	// Planner (Milestone 9 / Objective 11) turns Advisory's
+	// recommendations into bounded, expiring, self-directed
+	// commitments. Nil by default, exactly like World, Detector and
+	// Communicator: an agent that never calls WithPlanner() behaves
+	// identically to Milestones 1-8.
+	//
+	// Note the layering discipline this nil-ness preserves. The planner
+	// sits at the TOP of the one-way pipeline and reads everything
+	// below it; nothing below it reads the planner except at two
+	// explicit consultation points (quarantine at cooperation time,
+	// throttle at broadcast time), each guarded by a nil check. See
+	// plan.go's header for the full pipeline.
+	Planner *Planner
+
+	// Corroborations holds peer replies to this agent's corroboration
+	// requests, keyed by the entity asked about. Second-hand by
+	// construction, and never able to satisfy the first-hand-evidence
+	// gate on an irreversible action — see corroboration.go.
+	Corroborations map[EntityID][]Corroboration
+
+	// outboundLog timestamps recent heartbeat sends, the raw material
+	// for GoalConserveBandwidth's predicate. Bounded by trimming to
+	// planBudgetWindow on every read.
+	outboundLog []time.Time
+
+	// pendingReplies are corroboration answers owed to peers that asked,
+	// drained into the next heartbeat. Bounded by
+	// maxPendingCorroborationReplies so a flood of questions cannot grow
+	// this without limit — answering is optional, and an agent under
+	// question-flood simply stops queueing rather than falling over.
+	pendingReplies []Corroboration
+
 	// PictureInterval, if non-zero, makes Run() periodically log
 	// NetworkPicture() — useful for simulation harnesses observing
 	// long-run emergent behavior (Milestone 5 Extended) without instrumenting
@@ -208,6 +240,24 @@ func (a *Agent) WithWorldModel() *Agent {
 	return a
 }
 
+// WithPlanner (Milestone 9 / Objective 11) opts this agent into
+// planning and returns it for chaining, matching the same additive
+// pattern as every capability before it.
+//
+// Most useful with WithWorldModel() also in effect — the planner's
+// richest input is the Advisory ladder, and Advise falls back to
+// "unknown" for anything the graph cannot speak to. It is deliberately
+// not an error to enable planning alone: an agent with neither
+// networking nor a graph still has its OWN Status and its own events,
+// which is enough for GoalStaySound and GoalPreserveEvidence to be
+// meaningful. Degrade, never stall (invariant 5) applies to
+// construction as much as to partition.
+func (a *Agent) WithPlanner() *Agent {
+	a.Planner = NewPlanner(EntityID(a.State.ID))
+	a.Corroborations = make(map[EntityID][]Corroboration)
+	return a
+}
+
 // New creates an agent with empty initial state. Status starts at Calm
 // because an agent with zero observations has no evidence of anything
 // else — defaulting to alarm would mean reacting to ignorance, not to
@@ -292,6 +342,11 @@ func (a *Agent) Run(ctx context.Context) {
 			a.cooperate()
 			a.act()
 			a.recordMemory()
+			// Milestone 9: planning runs LAST on the sense tick,
+			// because the one-way pipeline means it reads what every
+			// step above it just concluded and writes back to none of
+			// them.
+			a.plan()
 		case <-heartbeatC:
 			a.broadcastHeartbeat()
 		case <-failureCheckC:
@@ -369,15 +424,38 @@ func (a *Agent) checkNeighborLiveness() {
 // currently in AddressBook (everyone discovered since). That union is
 // what lets the target list grow over time without anyone editing it.
 func (a *Agent) broadcastHeartbeat() {
+	now := time.Now()
+
+	// Milestone 9: ActThrottleGossip is self-limiting — the only peer
+	// it can inconvenience is this one. Skipping the send entirely
+	// (rather than sending a smaller packet) is what makes the action
+	// actually reduce outbound rate, which is the only thing
+	// GoalConserveBandwidth measures.
+	if a.Planner != nil && a.Planner.Throttled(now) {
+		return
+	}
+
 	hb := Heartbeat{
 		ID:          a.State.ID,
 		Status:      a.State.Status.String(),
 		DangerScore: a.State.DangerScore,
-		Timestamp:   time.Now(),
+		Timestamp:   now,
 		KnownPeers:  a.AddressBook.All(),
 		Events:      a.gossipPayload(),
 		ActiveEvent: a.activeEventSummary(),
 	}
+	if a.Planner != nil {
+		hb.CorroborationRequests = a.Planner.drainCorroborationRequests()
+	}
+	// Replies ride the next outgoing heartbeat rather than a dedicated
+	// response packet: the requester is a peer, so it will receive this
+	// broadcast anyway, and answering on the existing schedule means a
+	// flood of questions can never make this agent send more often than
+	// it already does.
+	hb.Corroborations = a.pendingReplies
+	a.pendingReplies = nil
+
+	a.outboundLog = append(a.outboundLog, now)
 
 	targets := make(map[string]bool)
 	for _, addr := range a.Seeds {
@@ -451,6 +529,16 @@ func (a *Agent) receiveHeartbeat(hb Heartbeat) {
 	if len(hb.Events) > 0 {
 		a.ingestEvents(hb.Events)
 	}
+
+	// Milestone 9: answer what this agent has an opinion on, and file
+	// what peers have told it. Both are no-ops without a planner.
+	if replies := a.answerCorroborations(hb); len(replies) > 0 {
+		a.pendingReplies = append(a.pendingReplies, replies...)
+		if len(a.pendingReplies) > maxPendingCorroborationReplies {
+			a.pendingReplies = a.pendingReplies[len(a.pendingReplies)-maxPendingCorroborationReplies:]
+		}
+	}
+	a.ingestCorroborations(hb.Corroborations)
 
 	eventNote := ""
 	if hb.ActiveEvent != nil {
@@ -526,14 +614,29 @@ func (a *Agent) cooperate() {
 		return // no neighbors yet — nothing to cooperate with
 	}
 
-	peers := make([]PeerSignal, len(all))
-	for i, nb := range all {
-		peers[i] = PeerSignal{
+	// Milestone 9: a quarantined peer (ActWithholdTrust) is excluded
+	// from this agent's cooperation math for the life of the
+	// quarantine. Note what is NOT happening — TrustTable is not
+	// consulted differently, and no score is edited. Trust
+	// reinforcement stays the sole author of trust; this suppresses a
+	// peer's INFLUENCE without rewriting this agent's stated opinion of
+	// it, which is decision 7's ownership rule applied to the one
+	// action that could most easily have violated it.
+	now := time.Now()
+	peers := make([]PeerSignal, 0, len(all))
+	for _, nb := range all {
+		if a.Planner != nil && a.Planner.Quarantined(EntityID(nb.ID), now) {
+			continue
+		}
+		peers = append(peers, PeerSignal{
 			ID:          nb.ID,
 			DangerScore: nb.DangerScore,
 			Live:        a.Neighbors.IsAlive(nb.ID, a.StaleThreshold),
 			EventType:   nb.ActiveEventType,
-		}
+		})
+	}
+	if len(peers) == 0 {
+		return // every known peer is quarantined — fall back to local reasoning
 	}
 
 	// Milestone 6: fold in this agent's own current event type so
@@ -769,6 +872,17 @@ func (a *Agent) NetworkPicture() string {
 			fmt.Fprintf(&b, "  %s\n", line)
 		}
 		fmt.Fprintf(&b, "%s\n", a.AdvisorySummary())
+	}
+
+	// Milestone 9: plans and the corroboration exchange, appended for
+	// the same reason the graph was — one surface for "what does this
+	// agent currently believe and intend," not several. Omitted
+	// entirely without a planner, so Milestone 1-8 output is unchanged.
+	if a.Planner != nil {
+		fmt.Fprintf(&b, "%s\n", a.PlanSummary())
+		if cs := a.CorroborationSummary(); cs != "" {
+			fmt.Fprintf(&b, "%s\n", cs)
+		}
 	}
 
 	return strings.TrimRight(b.String(), "\n")

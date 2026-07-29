@@ -258,10 +258,39 @@ func goalPermits(g Goal, a Action) bool {
 		// its own situational awareness at exactly the wrong moment.
 		return a == ActRecordEvidence || a == ActObserveCloser || a == ActEscalate
 	case GoalResolveUncertainty:
-		// Uncertainty is attacked with the cheap reversible middle of
-		// the ladder. Escalation is deliberately NOT here: "I don't know
-		// what this is" is not grounds for an irreversible act.
-		return a == ActObserveCloser || a == ActRequestCorroboration || a == ActWithholdTrust
+		// Escalation is deliberately NOT here: "I don't know what this
+		// is" is not grounds for an irreversible act.
+		//
+		// ActObserveCloser is deliberately not here either, which is
+		// less obvious and worth the paragraph. Uncertainty about a peer
+		// in this architecture is uncertainty about its TRUSTWORTHINESS
+		// (cue 2 of the advisory ladder fires on trust below
+		// CooperationThreshold), and watching does not resolve that:
+		//
+		//   - There is no "closer" to observe. A direct peer already
+		//     sends this agent every heartbeat it produces; attention
+		//     cannot extract information the protocol never carried.
+		//   - Trust moves through TrustTable.Reinforce, which runs on
+		//     cooperation every tick regardless of any attention set.
+		//     Watching changes nothing about how fast trust resolves.
+		//
+		// A 30-node live run made the cost of getting this wrong
+		// visible: because both rungs applied to a `verify` subject and
+		// ObserveCloser is cheaper, it won essentially every tie, and
+		// the bounded action budget under a goal literally named
+		// "resolve uncertainty" was spent almost entirely on the one
+		// action that resolves nothing — while RequestCorroboration,
+		// the action that actually goes and gets new evidence, fired
+		// only in the rare gap when ObserveCloser happened to be on
+		// cooldown.
+		//
+		// So ObserveCloser stays what it actually is: a SELF-DIRECTED
+		// VIGILANCE posture, available under GoalStaySound where "I am
+		// in trouble, pay more attention" is coherent. Resolving
+		// uncertainty about someone else means asking, or — when they
+		// are actively alerting without having earned trust — declining
+		// to listen.
+		return a == ActRequestCorroboration || a == ActWithholdTrust
 	case GoalPreserveEvidence:
 		return a == ActRecordEvidence
 	case GoalConserveBandwidth:

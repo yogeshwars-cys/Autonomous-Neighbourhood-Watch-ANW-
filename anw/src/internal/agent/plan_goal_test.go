@@ -116,6 +116,63 @@ func TestHigherPriorityGoalWinsSelection(t *testing.T) {
 	}
 }
 
+// ── Uncertainty is resolved by asking, not by staring ───────────────
+
+func TestUncertaintyIsResolvedByAskingNotWatching(t *testing.T) {
+	// A 30-node live run showed the whole action budget under
+	// GoalResolveUncertainty going to ActObserveCloser — which resolves
+	// nothing, since a direct peer already sends every heartbeat it has
+	// and trust moves through cooperation regardless of attention —
+	// while ActRequestCorroboration, the rung that actually gathers new
+	// evidence, fired only when ObserveCloser happened to be on
+	// cooldown.
+	p := NewPlanner("self")
+	base := time.Now()
+
+	in := planInputsFor("self", base, "b")
+	in.Advisories["b"] = Advisory{AdviseVerify, "b trust below cooperation threshold"}
+
+	plan := p.Plan(in)["b"]
+	if plan.Goal != GoalResolveUncertainty {
+		t.Fatalf("goal = %s, want resolve_uncertainty", plan.Goal)
+	}
+	if plan.Action == ActObserveCloser {
+		t.Fatal("watching a peer was chosen to resolve uncertainty about it — there is no 'closer' to observe, and trust does not move faster for being stared at")
+	}
+	if plan.Action != ActRequestCorroboration {
+		t.Errorf("action = %s, want request_corroboration", plan.Action)
+	}
+}
+
+func TestObserveCloserRemainsAvailableForSelfVigilance(t *testing.T) {
+	// The complement: removing ObserveCloser from resolve_uncertainty
+	// must not remove it from the goal where it IS coherent — "I am in
+	// trouble, pay more attention."
+	if !goalPermits(GoalStaySound, ActObserveCloser) {
+		t.Error("stay_sound must still permit observe_closer")
+	}
+	if goalPermits(GoalResolveUncertainty, ActObserveCloser) {
+		t.Error("resolve_uncertainty must not permit observe_closer")
+	}
+}
+
+func TestEveryGoalPermitsAtLeastOneApplicableAction(t *testing.T) {
+	// Guards the failure mode the fix could have introduced: narrowing a
+	// goal's permitted set until it can never act at all, leaving the
+	// planner able to notice a problem but never respond to it.
+	for _, g := range allGoals {
+		permitted := 0
+		for _, a := range actionLadder {
+			if a != ActNone && goalPermits(g, a) {
+				permitted++
+			}
+		}
+		if permitted == 0 {
+			t.Errorf("goal %s permits no action at all — it can be unsatisfied forever with no way to respond", g)
+		}
+	}
+}
+
 // ── Action metadata ─────────────────────────────────────────────────
 
 func TestActionOrderingAndProperties(t *testing.T) {

@@ -259,7 +259,7 @@ unexplained number is one nobody can defend later.
 
 ## Gaps found during implementation, and how they were closed
 
-Six things the design as written did not fully account for. Recorded here
+Seven things the design as written did not fully account for. Recorded here
 rather than silently patched.
 
 **1. `SourceDirect` does not exist.** Decision 4 referenced it; the actual
@@ -307,6 +307,49 @@ trouble itself. Closed by widening `GoalStaySound` to include a trusted,
 first-hand-confirmed neighbour — deliberately requiring the *same two
 conditions the escalation gates already impose*, so it widens what the
 agent will consider without widening what it may ultimately do.
+
+**7. The budget for "resolve uncertainty" was being spent on the one
+action that resolves nothing.** Found by running a ~30-node network and
+reading every decision it made — not by any test, and not visible at the
+4-node scale the demo script uses.
+
+`GoalResolveUncertainty` originally permitted both `ActObserveCloser`
+and `ActRequestCorroboration`. Both apply to a `verify` subject, and
+because the ladder is cost-ordered, the cheaper `ObserveCloser` won
+essentially every tie. Across 481 logged decisions, *every* one was
+either `observe_closer` (on a `verify` subject) or
+`request_corroboration` (on an `unknown` one) — corroboration fired for
+a `verify` subject exactly **once**, in the rare gap where
+`ObserveCloser` happened to still be on cooldown.
+
+That is the wrong allocation for two reasons that hold regardless of
+implementation state:
+
+- **There is no "closer" to observe.** A direct peer already sends this
+  agent every heartbeat it produces. Attention cannot extract
+  information the protocol never carried.
+- **Trust does not move faster for being watched.** Uncertainty about a
+  peer here *is* uncertainty about trustworthiness (advisory cue 2 fires
+  on trust below `CooperationThreshold`), and trust moves through
+  `TrustTable.Reinforce` on every cooperation tick, entirely
+  independently of any attention set.
+
+Closed by removing `ActObserveCloser` from `GoalResolveUncertainty`'s
+permitted set. It stays what it actually is — a **self-directed
+vigilance** posture under `GoalStaySound`, where "I am in trouble, pay
+more attention" is coherent. Resolving uncertainty about someone *else*
+means asking (`ActRequestCorroboration`), or declining to listen
+(`ActWithholdTrust`) when they are alerting without having earned trust.
+
+Verified on a fresh 20-node run: 320 corroboration requests and **zero**
+budget spent on attention, with 6,384 replies filed across the network,
+and the action budget still binding as designed.
+
+This is a general hazard of cost-ordered ladders worth stating plainly:
+**cheapest-first and most-useful-first are not the same ordering, and
+the ladder blindly follows cost.** `goalPermits` is the only place that
+can express "this rung is cheap but cannot help here," which makes it
+load-bearing in a way the original design did not treat it as being.
 
 ## Observed behavior, stated honestly
 
@@ -378,6 +421,9 @@ when both gates genuinely pass, so the negative tests are not vacuous.
 | `TestPlanExplanationNeverEmpty` | explainability |
 | `TestActNoneIsLoggedAsAPlan` | inaction is auditable |
 | `TestConfirmedTroubleNextDoorRaisesAGoal` | gap 6 closed |
+| `TestUncertaintyIsResolvedByAskingNotWatching` | gap 7 closed |
+| `TestObserveCloserRemainsAvailableForSelfVigilance` | gap 7's fix did not over-narrow |
+| `TestEveryGoalPermitsAtLeastOneApplicableAction` | no goal can be unsatisfiable-but-unactionable |
 | `TestUnconfirmedTroubleNextDoorDoesNotRaiseStaySound` | gap 6's fix is not a backdoor |
 | `TestPlannerStaysBoundedUnderSustainedLoad` | every planner-owned set stays bounded |
 

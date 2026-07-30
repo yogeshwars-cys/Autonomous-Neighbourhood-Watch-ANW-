@@ -1,6 +1,8 @@
 package agent
 
 import (
+	"math"
+	"sort"
 	"time"
 )
 
@@ -211,6 +213,23 @@ func (a *Agent) entitiesLinked(x, y EntityID) bool {
 
 // ── Cluster health ──────────────────────────────────────────────────
 
+// median of a slice of readings. Sorts a copy — the caller's slice is
+// built fresh per call, but mutating an argument to a read-only
+// measurement would be exactly the kind of downward write this whole
+// layer exists not to do.
+func median(xs []float64) float64 {
+	if len(xs) == 0 {
+		return 0
+	}
+	s := append([]float64(nil), xs...)
+	sort.Float64s(s)
+	mid := len(s) / 2
+	if len(s)%2 == 1 {
+		return s[mid]
+	}
+	return (s[mid-1] + s[mid]) / 2
+}
+
 // clusterHealth measures the neighbourhood, attributed to nothing.
 func (a *Agent) clusterHealth() ClusterHealth {
 	var h ClusterHealth
@@ -225,6 +244,7 @@ func (a *Agent) clusterHealth() ClusterHealth {
 	}
 
 	staleN, alertedN := 0, 0
+	peerDangers := make([]float64, 0, len(all))
 	for _, nb := range all {
 		if !a.Neighbors.IsAlive(nb.ID, a.StaleThreshold) {
 			staleN++
@@ -232,10 +252,28 @@ func (a *Agent) clusterHealth() ClusterHealth {
 		if nb.Affordances.Has(Alerted) {
 			alertedN++
 		}
+		peerDangers = append(peerDangers, nb.DangerScore)
 	}
 	h.StaleFraction = float64(staleN) / float64(h.Peers)
 	h.AlertedFraction = float64(alertedN) / float64(h.Peers)
 	h.MeanCooperativeDanger = a.State.CooperativeDanger
+
+	// Self-divergence: am I the one out of step? Measured against the
+	// MEDIAN peer rather than the mean, deliberately — the mean is
+	// dragged by exactly the noisy minority this check exists to tell
+	// apart from a noisy self, so a single screaming peer would make a
+	// perfectly ordinary agent look divergent.
+	//
+	// Compared against CooperativeDanger rather than the raw
+	// DangerScore because CooperativeDanger is precisely what
+	// Reinforce measures every peer's gap against — this reading has
+	// to describe the quantity that actually moves trust, not a
+	// related one.
+	if len(peerDangers) > 0 {
+		gap := math.Abs(a.State.CooperativeDanger - median(peerDangers))
+		h.SelfDivergence = math.Min(gap/maxExpectedDangerGap, 1.0)
+		h.SelfDivergenceKnown = true
+	}
 
 	if a.Trust != nil {
 		snap := a.Trust.Snapshot()

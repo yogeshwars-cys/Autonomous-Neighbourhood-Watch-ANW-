@@ -497,6 +497,99 @@ func TestAutoimmunityStaysSilentWhenDistrustHasCause(t *testing.T) {
 	}
 }
 
+// ── Self-outlier: the discrimination the indicator shipped without ──
+
+func TestSelfOutlierIsNotAutoimmunity(t *testing.T) {
+	// Identical on every field the original predicate read: most of the
+	// table below initialTrust, nothing alerting, cooperative danger
+	// below watchThreshold. The ONLY difference is that this agent
+	// knows it disagrees with its own neighbourhood — which makes the
+	// distrust caused rather than causeless.
+	h := ClusterHealth{
+		Peers:                     10,
+		TrustBelowInitialFraction: 0.9,
+		AlertedFraction:           0,
+		MeanCooperativeDanger:     0.05,
+		SelfDivergence:            0.95,
+		SelfDivergenceKnown:       true,
+	}
+	if !h.SelfOutlier() {
+		t.Fatal("divergence of 0.95 is far past the penalty threshold and must read as self-outlier")
+	}
+	if h.Autoimmune() {
+		t.Error("an agent that disagrees with everyone is not being attacked by its neighbourhood")
+	}
+	if strings.Contains(h.Explain(), "⚠ AUTOIMMUNITY") {
+		t.Errorf("explanation still claims autoimmunity: %s", h.Explain())
+	}
+	if !strings.Contains(h.Explain(), "THIS AGENT is the outlier") {
+		t.Errorf("explanation does not name the real cause: %s", h.Explain())
+	}
+}
+
+func TestSelfOutlierThresholdIsTheTrustPenaltyThreshold(t *testing.T) {
+	// The divergence at which this reading flips must be the SAME
+	// divergence at which Reinforce starts costing trust. Any other
+	// constant would be a second, unanchored notion of "disagreement".
+	below := ClusterHealth{Peers: 4, SelfDivergenceKnown: true,
+		SelfDivergence: reputationCrossover - 0.01}
+	atOrAbove := ClusterHealth{Peers: 4, SelfDivergenceKnown: true,
+		SelfDivergence: reputationCrossover}
+
+	if below.SelfOutlier() {
+		t.Error("divergence below the penalty threshold is net-rewarded and is not outlier behaviour")
+	}
+	if !atOrAbove.SelfOutlier() {
+		t.Error("divergence at the penalty threshold is where trust starts eroding and must count")
+	}
+}
+
+func TestUnmeasurableDivergenceNeverMasqueradesAsAgreement(t *testing.T) {
+	// Open-world discipline, the same rule VerdictUnknown and
+	// EfficacyScore.Sufficient already follow: never read "could not
+	// measure" as "measured, and fine". An unknown divergence must not
+	// silently suppress the autoimmunity finding.
+	h := ClusterHealth{
+		Peers:                     10,
+		TrustBelowInitialFraction: 0.9,
+		AlertedFraction:           0,
+		MeanCooperativeDanger:     0.05,
+		SelfDivergence:            0.99, // set, but never measured
+		SelfDivergenceKnown:       false,
+	}
+	if h.SelfOutlier() {
+		t.Error("an unmeasured divergence must never satisfy the outlier test")
+	}
+	if !h.Autoimmune() {
+		t.Error("with no divergence reading available the finding must stand, not be silently dropped")
+	}
+}
+
+// ── Abstention: no data is not a rate ───────────────────────────────
+
+func TestAbstentionIsNeverDisplayedAsZeroWhenNothingWasJudged(t *testing.T) {
+	// "abstention 0.0%" reads as exactly the failure this milestone
+	// warns about — reflection confidently resolving everything — when
+	// it actually means nothing has been judged yet.
+	r := reflectorWith(t, "self")
+	out := r.Summary(ClusterHealth{Peers: 3}, time.Now())
+
+	if strings.Contains(out, "abstention 0.0%") {
+		t.Errorf("empty tally rendered as a 0%% abstention rate: %s", out)
+	}
+	if !strings.Contains(out, "abstention n/a") {
+		t.Errorf("empty tally must say so explicitly: %s", out)
+	}
+
+	// And once something IS judged, the real rate comes back.
+	now := time.Now()
+	commit(r, ActObserveCloser, "b", nil, now)
+	r.Resolve(reflectInputs{Now: now.Add(2 * verdictWindow)})
+	if got := r.Summary(ClusterHealth{Peers: 3}, now); !strings.Contains(got, "abstention 100.0%") {
+		t.Errorf("a judged tally must report its real rate: %s", got)
+	}
+}
+
 // ── Summary and determinism ─────────────────────────────────────────
 
 func TestReflectionSummaryIsExplainableAndDeterministic(t *testing.T) {

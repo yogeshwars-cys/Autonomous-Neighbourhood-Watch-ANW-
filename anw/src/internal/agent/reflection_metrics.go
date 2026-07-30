@@ -191,6 +191,12 @@ type Accuracy struct {
 	AbstentionRate float64
 }
 
+// Judged is everything the abstention rate is computed over. Zero means
+// the rate is undefined rather than zero — see Summary.
+func (a Accuracy) Judged() int {
+	return a.BorneOut + a.Falsified + a.Unknown + a.Dropped
+}
+
 func (r *Reflector) Accuracy() Accuracy {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -263,6 +269,65 @@ type ClusterHealth struct {
 
 	// GossipVolume — digests heard per window.
 	GossipVolume int
+
+	// SelfDivergence is how far THIS AGENT's own view sits from the
+	// median of what its peers report, on the same normalized scale
+	// Reinforce penalises with (gap / maxExpectedDangerGap, clamped to
+	// 1). Zero means "I see what my neighbourhood sees."
+	//
+	// This is the missing term that made the first version of the
+	// autoimmunity indicator unable to answer its own question, and
+	// the flaw was found by running the demo rather than by reading it.
+	// See SelfOutlier.
+	SelfDivergence float64
+
+	// SelfDivergenceKnown reports whether SelfDivergence could be
+	// computed at all — a peer that has never broadcast a danger score
+	// supplies no comparison, and an agent with no peers supplies
+	// none either. Kept explicit so "not measurable" can never be read
+	// as "measured, and zero", which is the same open-world discipline
+	// VerdictUnknown and Sufficient already apply.
+	SelfDivergenceKnown bool
+}
+
+// SelfOutlier reports whether this agent is the one out of step with
+// its neighbourhood, rather than the other way round.
+//
+// ── Why this exists ─────────────────────────────────────────────────
+//
+// Reinforce penalises the GAP between a peer's danger score and this
+// agent's own blended view — it has no idea which side of that gap is
+// correct. So a single agent whose sensor is genuinely noisier than
+// everyone else's disagrees with EVERY peer it has, loses trust in all
+// of them at trustLoss per heartbeat, and drives its whole table to
+// the floor within seconds.
+//
+// From the inside that is indistinguishable from the failure this
+// indicator was built to catch: most of the table below initialTrust,
+// nothing visibly alarming. An 8-node demo run made the ambiguity
+// concrete — the ONLY two nodes that ever flagged autoimmunity were
+// the two the script deliberately made 12x noisier than their peers,
+// and every calm node sat at exactly 2/7 = 0.29 below initialTrust,
+// those two noisy peers and nobody else.
+//
+// So the un-discriminated indicator answered a different question than
+// the one it was asked. It could say "trust collapsed without visible
+// cause" but not "and the cause is not me," which is precisely the
+// distinction between an immune system attacking healthy tissue and a
+// thermometer reading high.
+//
+// The check is deliberately available locally and costs no wire
+// traffic: peers already broadcast their danger scores in every
+// heartbeat, so the comparison is against evidence this agent was
+// given rather than anything it asks for or infers.
+//
+// Compared against reputationCrossover — the exact normalized gap at
+// which Reinforce's delta flips from reward to penalty — because that
+// is the threshold that actually governs whether the disagreement is
+// costing trust. Any other constant here would be a second, unanchored
+// notion of "disagreement" in a codebase that already has one.
+func (c ClusterHealth) SelfOutlier() bool {
+	return c.SelfDivergenceKnown && c.SelfDivergence >= reputationCrossover
 }
 
 // Autoimmune reports whether this agent has quietly turned on its own
@@ -278,11 +343,20 @@ type ClusterHealth struct {
 // indicators stay flat, then trustLoss's asymmetry is MALFUNCTION, not
 // caution. A neighbourhood cannot be simultaneously untrustworthy and
 // visibly fine.
+//
+// The SelfOutlier clause is the one this indicator shipped without and
+// needed: without it, "my neighbourhood turned on me for no reason" and
+// "I am the noisy one and disagree with everybody" produce the exact
+// same reading, and the second is not autoimmunity at all — it is the
+// trust system working as designed on an agent that is genuinely out
+// of step. Autoimmunity is distrust without visible cause; a cause
+// this agent can see in its OWN divergence is a visible cause.
 func (c ClusterHealth) Autoimmune() bool {
 	return c.Peers > 0 &&
 		c.TrustBelowInitialFraction > autoimmunityFraction &&
 		c.AlertedFraction == 0 &&
-		c.MeanCooperativeDanger < watchThreshold
+		c.MeanCooperativeDanger < watchThreshold &&
+		!c.SelfOutlier()
 }
 
 // Explain renders the autoimmunity finding, or its absence, in one
@@ -299,6 +373,14 @@ func (c ClusterHealth) Explain() string {
 		return "no peers yet — nothing to assess"
 	case c.AlertedFraction > 0:
 		return fmt.Sprintf("distrust has visible cause (%.0f%% of peers currently alerted)", c.AlertedFraction*100)
+	case c.TrustBelowInitialFraction > autoimmunityFraction && c.SelfOutlier():
+		// Named separately from the generic "trust intact" branch
+		// because it is a genuinely different finding, and the more
+		// actionable of the two: the distrust is real, it just is not
+		// the neighbourhood's fault.
+		return fmt.Sprintf(
+			"NOT autoimmunity: %.0f%% of peers below initialTrust, but THIS AGENT is the outlier (divergence %.2f from peer median, penalty threshold %.2f) — it disagrees with everyone, so trustLoss is working as designed",
+			c.TrustBelowInitialFraction*100, c.SelfDivergence, reputationCrossover)
 	case c.TrustBelowInitialFraction <= autoimmunityFraction:
 		return fmt.Sprintf("trust broadly intact (%.0f%% below initialTrust, threshold %.0f%%)",
 			c.TrustBelowInitialFraction*100, autoimmunityFraction*100)
@@ -328,7 +410,15 @@ func (r *Reflector) Summary(health ClusterHealth, now time.Time) string {
 	if acc.Dropped > 0 {
 		fmt.Fprintf(&b, " / %d dropped (ledger full)", acc.Dropped)
 	}
-	fmt.Fprintf(&b, "  (abstention %.1f%%)", acc.AbstentionRate*100)
+	// "abstention 0.0%" on an empty tally reads as exactly the failure
+	// this milestone warns about — a reflection layer confidently
+	// resolving everything — when it in fact means nothing has been
+	// judged yet. Never display "no data" as a rate.
+	if acc.Judged() == 0 {
+		b.WriteString("  (abstention n/a — nothing judged yet)")
+	} else {
+		fmt.Fprintf(&b, "  (abstention %.1f%%)", acc.AbstentionRate*100)
+	}
 
 	scores := r.Efficacy()
 	if len(scores) == 0 {
@@ -343,10 +433,14 @@ func (r *Reflector) Summary(health ClusterHealth, now time.Time) string {
 		}
 	}
 
-	fmt.Fprintf(&b, "\n  cluster:     peers=%d stale=%.2f trust_var=%.3f below_initial=%.2f alerted=%.2f mean_danger=%.3f gossip=%d",
+	divergence := "n/a"
+	if health.SelfDivergenceKnown {
+		divergence = fmt.Sprintf("%.2f", health.SelfDivergence)
+	}
+	fmt.Fprintf(&b, "\n  cluster:     peers=%d stale=%.2f trust_var=%.3f below_initial=%.2f alerted=%.2f mean_danger=%.3f self_divergence=%s gossip=%d",
 		health.Peers, health.StaleFraction, health.TrustVariance,
 		health.TrustBelowInitialFraction, health.AlertedFraction,
-		health.MeanCooperativeDanger, health.GossipVolume)
+		health.MeanCooperativeDanger, divergence, health.GossipVolume)
 
 	fmt.Fprintf(&b, "\n  society:     %s", health.Explain())
 

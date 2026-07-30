@@ -387,6 +387,113 @@ func TestAutoimmunityDetectedOnRealTrustCollapse(t *testing.T) {
 	t.Logf("society reading: %s", h.Explain())
 }
 
+func TestTheNoisyAgentIsDiagnosedAsTheOutlierNotTheVictim(t *testing.T) {
+	// The case an 8-node demo run produced on every single run, and
+	// which the first version of this indicator got exactly backwards.
+	//
+	// This agent's own view is far above its neighbourhood's. Reinforce
+	// penalises the GAP without knowing which side is right, so it
+	// distrusts every peer it has within seconds — producing a reading
+	// indistinguishable from autoimmunity unless divergence is checked.
+	a := reflectTestAgent("self")
+	now := time.Now()
+
+	for _, peer := range []string{"b", "c", "d", "e"} {
+		a.receiveHeartbeat(Heartbeat{ID: peer, Status: "CALM", DangerScore: 0.02, Timestamp: now})
+		for i := 0; i < 40; i++ {
+			a.Trust.Reinforce(peer, 0.02, 0.55) // sustained disagreement
+		}
+	}
+	a.State.Observe(Observation{Timestamp: now, Value: 1})
+	a.State.CooperativeDanger = 0.28 // noisy self, still under watchThreshold
+
+	h := a.clusterHealth()
+	if h.TrustBelowInitialFraction <= autoimmunityFraction {
+		t.Fatalf("test premise broken: only %.2f of peers below initialTrust", h.TrustBelowInitialFraction)
+	}
+	if h.AlertedFraction != 0 {
+		t.Fatalf("test premise broken: neighbourhood is visibly alarming (%.2f alerted)", h.AlertedFraction)
+	}
+	if !h.SelfOutlier() {
+		t.Fatalf("self divergence %.2f not recognised as outlier behaviour", h.SelfDivergence)
+	}
+	if h.Autoimmune() {
+		t.Errorf("the noisy agent was diagnosed as the victim of its neighbourhood: %s", h.Explain())
+	}
+	t.Logf("society reading: %s", h.Explain())
+}
+
+func TestSelfDivergenceIsRobustToASingleScreamingPeer(t *testing.T) {
+	// Why the median and not the mean: one peer at maximum danger drags
+	// a mean far enough to make an entirely ordinary agent look like
+	// the outlier, which would suppress exactly the findings this
+	// indicator exists to report.
+	a := reflectTestAgent("self")
+	now := time.Now()
+
+	for _, peer := range []string{"b", "c", "d", "e"} {
+		a.receiveHeartbeat(Heartbeat{ID: peer, Status: "CALM", DangerScore: 0.05, Timestamp: now})
+	}
+	a.receiveHeartbeat(Heartbeat{ID: "loud", Status: "ALERT", DangerScore: 1.0, Timestamp: now})
+
+	a.State.Observe(Observation{Timestamp: now, Value: 1})
+	a.State.CooperativeDanger = 0.06 // in step with the calm majority
+
+	h := a.clusterHealth()
+	if !h.SelfDivergenceKnown {
+		t.Fatal("peers broadcast danger scores, so divergence is measurable")
+	}
+	if h.SelfOutlier() {
+		t.Errorf("an agent agreeing with the calm majority was called the outlier (divergence %.2f)", h.SelfDivergence)
+	}
+
+	// Sanity: the mean WOULD have called it divergent, which is the
+	// whole reason the median is used.
+	meanGap := (0.05*4 + 1.0) / 5
+	if got := (meanGap - 0.06) / maxExpectedDangerGap; got < reputationCrossover {
+		t.Fatalf("test premise broken: the mean would not have misfired either (%.2f)", got)
+	}
+}
+
+func TestDivergenceIsUnknownWithNoPeersRatherThanZero(t *testing.T) {
+	a := reflectTestAgent("self")
+	a.State.Observe(Observation{Timestamp: time.Now(), Value: 1})
+
+	h := a.clusterHealth()
+	if h.SelfDivergenceKnown {
+		t.Error("an agent with no peers has nothing to diverge from")
+	}
+	if h.SelfOutlier() {
+		t.Error("no peers must never produce an outlier verdict")
+	}
+}
+
+// ── The seed: what makes the two-arm comparison an actual comparison ──
+
+func TestSeededSensorsObserveIdenticalSequences(t *testing.T) {
+	// TestReflectionChangesNoBehaviour proves the claim in-process. The
+	// demo script proves it across two real networks — but could only
+	// claim "order of magnitude" agreement while each arm watched its
+	// own random world. A seed is what upgrades that to a real A/B.
+	x := NewSeededSyntheticSensor(10, 1, 0.3, 8, 42)
+	y := NewSeededSyntheticSensor(10, 1, 0.3, 8, 42)
+	z := NewSeededSyntheticSensor(10, 1, 0.3, 8, 43)
+
+	var sawDifference bool
+	for i := 0; i < 200; i++ {
+		a, b, c := x.Read(), y.Read(), z.Read()
+		if a != b {
+			t.Fatalf("same seed diverged at reading %d: %v vs %v", i, a, b)
+		}
+		if a != c {
+			sawDifference = true
+		}
+	}
+	if !sawDifference {
+		t.Error("different seeds produced identical streams — the seed is not reaching the RNG")
+	}
+}
+
 // ── Bounded under load ──────────────────────────────────────────────
 
 func TestReflectionStaysBoundedUnderSustainedLoad(t *testing.T) {

@@ -22,6 +22,8 @@ func main() {
 	id := flag.String("id", "node-1", "agent identifier")
 	tick := flag.Duration("tick", 500*time.Millisecond, "observation interval")
 	spikeProb := flag.Float64("spike-prob", 0.05, "chance per tick of an injected anomaly")
+	spikeMag := flag.Float64("spike-mag", 8.0, "size of an injected anomaly, against a sensor mean of 10 (large values are what make StatusAlert reachable at all)")
+	seed := flag.Int64("seed", 0, "RNG seed for the synthetic sensor (0 = seed from the clock). Two runs given the same seed observe the identical sequence, which is what makes an A/B comparison between two runs meaningful")
 	maxTicks := flag.Int("max-ticks", 0, "run for exactly this many ticks and then shut down (0 = run forever)")
 
 	listen := flag.String("listen", "", "UDP address to listen on for peer heartbeats, e.g. :9001 (empty = networking disabled)")
@@ -51,7 +53,12 @@ func main() {
 		defer cancel()
 	}
 
-	sensor := agent.NewSyntheticSensor(10.0, 1.0, *spikeProb, 8.0)
+	var sensor agent.Sensor
+	if *seed != 0 {
+		sensor = agent.NewSeededSyntheticSensor(10.0, 1.0, *spikeProb, *spikeMag, *seed)
+	} else {
+		sensor = agent.NewSyntheticSensor(10.0, 1.0, *spikeProb, *spikeMag)
+	}
 	a := agent.New(*id, sensor, *tick)
 
 	if *adaptive {

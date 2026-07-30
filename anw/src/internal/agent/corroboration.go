@@ -3,6 +3,7 @@ package agent
 import (
 	"fmt"
 	"sort"
+	"time"
 )
 
 // ── Milestone 9, Phase 4: the corroboration exchange ────────────────
@@ -71,6 +72,19 @@ type Corroboration struct {
 	// Recommendation is the responder's own Advise() verdict about
 	// About, in the same closed vocabulary this agent uses.
 	Recommendation string `json:"recommendation"`
+
+	// Since is when the responder's CURRENT view of About began — the
+	// raw material for the recipient's timestamp gate (Milestone 10,
+	// decision 2b). A reply counts as substantiation only if the
+	// responder held this opinion BEFORE the recipient started
+	// worrying; a belief formed afterwards may be the recipient's own
+	// alarm returning after a lap around the network.
+	//
+	// Zero when the responder has no reflection enabled, and an
+	// unstamped reply is treated as unusable rather than as
+	// arbitrarily old — otherwise the guard could be bypassed by simply
+	// omitting a field.
+	Since time.Time `json:"since,omitempty"`
 
 	// FirstHand reports whether the RESPONDER had locally-observed
 	// grounds. Deliberately informational only: it tells this agent that
@@ -172,12 +186,22 @@ func (a *Agent) answerCorroborations(hb Heartbeat) []Corroboration {
 		if adv.Recommendation == AdviseUnknown {
 			continue // no opinion is not an answer worth the bytes
 		}
-		out = append(out, Corroboration{
+		reply := Corroboration{
 			About:          about,
 			From:           a.State.ID,
 			Recommendation: adv.Recommendation,
 			FirstHand:      a.firstHandEvidence(about),
-		})
+		}
+		// Stamp when this opinion began, so the asker can apply its own
+		// timestamp gate. Only available with reflection enabled; an
+		// unstamped reply is still a valid answer, just not usable as
+		// substantiation by a reflecting recipient.
+		if a.Reflector != nil {
+			if rec, since, ok := a.Reflector.AdvisoryOnset(about); ok && rec == adv.Recommendation {
+				reply.Since = since
+			}
+		}
+		out = append(out, reply)
 	}
 	return out
 }

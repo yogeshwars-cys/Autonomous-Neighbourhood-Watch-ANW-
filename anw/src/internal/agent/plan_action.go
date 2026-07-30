@@ -48,7 +48,17 @@ func (a *Agent) plan() {
 	sort.Slice(subjects, func(i, j int) bool { return subjects[i] < subjects[j] })
 
 	for _, id := range subjects {
-		a.applyPlan(plans[id], now)
+		p := plans[id]
+		a.applyPlan(p, now)
+
+		// Milestone 10: file freshly-committed plans into the reflection
+		// ledger, capturing the concern AS IT WAS AT COMMIT TIME. Only
+		// on the tick a plan is first committed — the same guard
+		// applyPlan uses — so a four-second commitment is judged once,
+		// not once per tick it remains in force.
+		if a.Reflector != nil && p.Action != ActNone && p.Committed.Equal(now) {
+			a.Reflector.Record(p, p.Eligible, a.Advise(p.Subject), now)
+		}
 	}
 }
 

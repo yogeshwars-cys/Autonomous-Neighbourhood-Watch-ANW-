@@ -396,6 +396,17 @@ type Plan struct {
 	Goal   Goal
 	Action Action
 
+	// Eligible is what ELSE applied during this ladder walk but lost to
+	// a cheaper rung (Milestone 10). Empty when nothing else applied.
+	//
+	// Carried on the Plan rather than recomputed later because it is a
+	// fact about the MOMENT OF CHOICE: the same subject a tick later may
+	// have a different eligible set (cooldowns, budget, dwell), so
+	// reconstructing it after the fact would answer a different
+	// question. Reflection uses it as the control group that separates
+	// causing from preceding — see reflection_metrics.go.
+	Eligible []Action
+
 	// Explanation is one line saying WHY, honoring the README's
 	// explainability principle. Never empty — mirrors
 	// Advisory.Explanation exactly, including the name, so a reader

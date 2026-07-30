@@ -108,6 +108,17 @@ type Agent struct {
 	// plan.go's header for the full pipeline.
 	Planner *Planner
 
+	// Reflector (Milestone 10 / Objective 12) evaluates this agent's own
+	// past commitments and reports on the health of its neighbourhood.
+	// Nil by default like every capability before it.
+	//
+	// It is the top of the pipeline and writes to NOTHING — not trust,
+	// not thresholds, not the graph, not the ladder. Reflection computes
+	// and logs, deliberately, for a full milestone: a system that starts
+	// learning from a broken measurement does not notice the measurement
+	// is broken.
+	Reflector *Reflector
+
 	// Corroborations holds peer replies to this agent's corroboration
 	// requests, keyed by the entity asked about. Second-hand by
 	// construction, and never able to satisfy the first-hand-evidence
@@ -304,6 +315,7 @@ func (a *Agent) Run(ctx context.Context) {
 	var heartbeatC <-chan time.Time
 	var failureCheckC <-chan time.Time
 	var pictureC <-chan time.Time
+	var reflectC <-chan time.Time
 
 	if a.Communicator != nil {
 		incoming = a.Communicator.Listen(ctx)
@@ -326,6 +338,15 @@ func (a *Agent) Run(ctx context.Context) {
 		defer pictureTicker.Stop()
 		pictureC = pictureTicker.C
 	}
+	if a.Reflector != nil {
+		// Milestone 10: resolution runs on its OWN cadence, not the
+		// sense tick. A verdict is about a window that has closed, so
+		// judging more often than the window rolls would just re-ask a
+		// question whose answer cannot have changed.
+		reflectTicker := time.NewTicker(reflectionInterval)
+		defer reflectTicker.Stop()
+		reflectC = reflectTicker.C
+	}
 	// If a.Communicator is nil, incoming, heartbeatC and failureCheckC stay nil.
 	// A nil channel in a select simply never fires. Same for pictureC when
 	// PictureInterval is 0.
@@ -347,12 +368,20 @@ func (a *Agent) Run(ctx context.Context) {
 			// step above it just concluded and writes back to none of
 			// them.
 			a.plan()
+			// Milestone 10: reflection samples first-hand facts about
+			// live commitments AFTER planning, so a commitment made
+			// this tick starts accumulating observations immediately.
+			a.reflectTick(t)
 		case <-heartbeatC:
 			a.broadcastHeartbeat()
 		case <-failureCheckC:
 			a.checkNeighborLiveness()
 		case <-pictureC:
 			log.Print(a.NetworkPicture())
+		case t := <-reflectC:
+			if n := a.reflect(t); n > 0 {
+				log.Printf("[%s] reflection: resolved %d commitment(s)", a.State.ID, n)
+			}
 		case hb, ok := <-incoming:
 			if !ok {
 				incoming = nil // communicator shut down; stop selecting on it
@@ -882,6 +911,14 @@ func (a *Agent) NetworkPicture() string {
 		fmt.Fprintf(&b, "%s\n", a.PlanSummary())
 		if cs := a.CorroborationSummary(); cs != "" {
 			fmt.Fprintf(&b, "%s\n", cs)
+		}
+	}
+
+	// Milestone 10: reflection last, because it is the top of the
+	// pipeline and reads everything above it.
+	if a.Reflector != nil {
+		for _, line := range strings.Split(a.ReflectionSummary(), "\n") {
+			fmt.Fprintf(&b, "  %s\n", line)
 		}
 	}
 

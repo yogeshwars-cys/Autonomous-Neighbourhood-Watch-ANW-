@@ -37,6 +37,7 @@ func main() {
 	learningTicks := flag.Int("learning-ticks", 0, "Milestone 6: number of initial ticks during which unrecognized shapes are captured as baseline patterns instead of flagged as novel_pattern (0 = no learning phase)")
 	memorySuppress := flag.Bool("memory-suppress", false, "Milestone 7: enable memory-influenced DangerScore suppression — familiar event patterns get a bounded discount (up to 40%)")
 	world := flag.Bool("world", false, "Milestone 8 / Objective 10: maintain a local knowledge graph (reachability, trust, correlated segments) and log advisories with -picture-interval")
+	reflect := flag.Bool("reflect", false, "Milestone 10 / Objective 12: enable reflection — judge past commitments, measure action efficacy, and report neighbourhood health (best with -plan)")
 	plan := flag.Bool("plan", false, "Milestone 9 / Objective 11: enable planning — turn advisories into bounded, expiring, self-directed commitments (best with -world)")
 
 	flag.Parse()
@@ -110,6 +111,15 @@ func main() {
 	// world model attaches after networking: the graph is the planner's
 	// richest input, and warning about the degraded combination is
 	// worth more than grouping the opt-ins together.
+	if *reflect {
+		a.WithReflection()
+		if !*plan {
+			log.Printf("[%s] reflection enabled without -plan — there will be no commitments to judge, but cluster health is still reported", *id)
+		} else {
+			log.Printf("[%s] reflection enabled (Objective 12: self-evaluation; changes NO behaviour by design)", *id)
+		}
+	}
+
 	if *plan {
 		a.WithPlanner()
 		if !*world {

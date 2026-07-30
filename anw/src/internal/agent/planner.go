@@ -175,6 +175,35 @@ func NewPlanner(self EntityID) *Planner {
 
 // ── Goal selection ──────────────────────────────────────────────────
 
+// effectiveAdvisory is the advisory the planner will ACTUALLY act on:
+// the Milestone 8 recommendation after decision 3's trust re-gate.
+//
+// Single source of truth for both goal selection and the ladder walk,
+// and it exists because those two disagreeing was a real bug. Goal
+// selection originally read the RAW advisory while the ladder read the
+// re-gated one, which opened a hole for the most common situation a
+// live network produces:
+//
+//	an alerting but untrusted peer yields a raw `escalate` →
+//	GoalResolveUncertainty only fires on verify/unknown, so it stays
+//	satisfied → GoalStaySound needs trusted + first-hand, so it stays
+//	satisfied too → NO goal is unsatisfied → ActNone, forever.
+//
+// Decision 3's whole point is that an untrusted escalate becomes a
+// VERIFY — something to go and check. Reading the raw advisory during
+// goal selection meant the downgrade could never be reached, so the
+// planner silently ignored precisely the peers it was most supposed to
+// investigate. Re-gating here makes the downgrade the thing that drives
+// everything downstream, which is what decision 3 always said.
+func (in planInputs) effectiveAdvisory(id EntityID) (Advisory, bool) {
+	adv := in.Advisories[id]
+	trust, ok := in.Trust[id]
+	if !ok {
+		trust = initialTrust
+	}
+	return regateAdvisory(adv, trust, trustedAt(in.Trust, id))
+}
+
 // unsatisfied evaluates one goal's predicate against local state. A
 // goal is unsatisfied when its predicate is FALSE — i.e. when there is
 // work to do.
@@ -207,6 +236,10 @@ func (in planInputs) unsatisfied(g Goal) bool {
 			if id == in.Self {
 				continue
 			}
+			// No re-gate needed here: this clause already requires the
+			// peer to be trusted, and regateAdvisory only ever downgrades
+			// an escalate from an UNTRUSTED peer — so raw and effective
+			// necessarily agree on every entity that could satisfy it.
 			if in.Advisories[id].Recommendation == AdviseEscalate &&
 				in.FirstHand[id] && trustedAt(in.Trust, id) {
 				return true
@@ -218,7 +251,10 @@ func (in planInputs) unsatisfied(g Goal) bool {
 			if id == in.Self {
 				continue
 			}
-			switch in.Advisories[id].Recommendation {
+			// The EFFECTIVE advisory, so a downgraded escalate counts as
+			// the verify it became — see effectiveAdvisory.
+			adv, _ := in.effectiveAdvisory(id)
+			switch adv.Recommendation {
 			case AdviseVerify, AdviseUnknown:
 				return true
 			}
@@ -482,12 +518,7 @@ func (p *Planner) Plan(in planInputs) map[EntityID]Plan {
 }
 
 func (p *Planner) planForLocked(subject EntityID, goal Goal, haveGoal bool, in planInputs) Plan {
-	adv := in.Advisories[subject]
-	trust, ok := in.Trust[subject]
-	if !ok {
-		trust = initialTrust
-	}
-	adv, downgraded := regateAdvisory(adv, trust, trustedAt(in.Trust, subject))
+	adv, downgraded := in.effectiveAdvisory(subject)
 
 	incumbent, hasIncumbent := p.current[subject]
 
@@ -533,24 +564,42 @@ func (p *Planner) planForLocked(subject EntityID, goal Goal, haveGoal bool, in p
 	}
 
 	// ── The ladder: cheapest first, first match wins ────────────────
+	//
+	// The eligible set is collected in full BEFORE one is chosen, rather
+	// than returning on the first match. Two reasons, and the second is
+	// what changed in Milestone 10:
+	//
+	//  1. The chosen action is still simply the cheapest eligible one —
+	//     identical behavior, since applies() depends only on state that
+	//     does not change during a single walk.
+	//  2. The rungs that applied and LOST are exactly the control group
+	//     reflection needs to tell causing from preceding. Discarding
+	//     them (as returning early did) threw away the denominator of
+	//     every efficacy measurement for free.
+	var eligible []Action
 	for _, a := range actionLadder {
 		if a == ActNone {
 			continue // the fallback, not a candidate
 		}
-		if !goalPermits(goal, a) || !p.applies(a, subject, adv, in) {
-			continue
+		if goalPermits(goal, a) && p.applies(a, subject, adv, in) {
+			eligible = append(eligible, a)
 		}
+	}
+
+	if len(eligible) > 0 {
+		chosen := eligible[0] // cheapest, because actionLadder is cost-ordered
+		withheld := append([]Action(nil), eligible[1:]...)
 
 		// Continuing the SAME action across a dwell boundary is not a
 		// new commitment and must not be charged to the budget again —
 		// otherwise a stable, correct plan would bankrupt the agent just
 		// by remaining correct.
-		continuing := hasIncumbent && incumbent.Action == a && !incumbent.Expired(in.Now)
-		if !continuing && !p.budget.spend(a, in.Now) {
+		continuing := hasIncumbent && incumbent.Action == chosen && !incumbent.Expired(in.Now)
+		if !continuing && !p.budget.spend(chosen, in.Now) {
 			return p.commitLocked(subject, Plan{
 				Subject: subject, Executor: p.self, Goal: goal, Action: ActNone,
 				Explanation: fmt.Sprintf("BUDGET EXHAUSTED (%d/%d actions this window), wanted %s",
-					p.budget.spentInWindow(in.Now), p.budget.limit, a),
+					p.budget.spentInWindow(in.Now), p.budget.limit, chosen),
 			}, in.Now, incumbent)
 		}
 
@@ -558,11 +607,12 @@ func (p *Planner) planForLocked(subject EntityID, goal Goal, haveGoal bool, in p
 		if downgraded {
 			why += ", escalate downgraded on trust re-check"
 		}
-		if a == ActEscalate {
+		if chosen == ActEscalate {
 			why += ", first-hand evidence present"
 		}
 		return p.commitLocked(subject, Plan{
-			Subject: subject, Executor: p.self, Goal: goal, Action: a,
+			Subject: subject, Executor: p.self, Goal: goal, Action: chosen,
+			Eligible:    withheld,
 			Explanation: why,
 		}, in.Now, incumbent)
 	}

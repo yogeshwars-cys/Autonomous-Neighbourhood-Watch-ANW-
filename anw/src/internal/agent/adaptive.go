@@ -42,10 +42,10 @@ type AdaptiveThresholds struct {
 }
 
 const (
-	// adaptiveSensitivity (k) controls how many standard deviations of
-	// "wiggle room" get added to the base thresholds. Higher k = more
-	// tolerant of a noisy history before raising alarms.
-	adaptiveSensitivity = 1.5
+	// adaptiveSensitivity (k) is how many standard deviations above its
+	// own background mean a danger score must be before it counts as
+	// unusual for this sensor: the usual three-sigma control limit.
+	adaptiveSensitivity = 3.0
 
 	// Bounds prevent a pathologically noisy or pathologically quiet
 	// history from pushing thresholds somewhere absurd (e.g. alert
@@ -89,12 +89,16 @@ func (a *AdaptiveThresholds) stddev() float64 {
 }
 
 // Thresholds returns the CURRENT effective (watch, alert) cutoffs,
-// widened proportionally to how volatile this agent's own DangerScore
-// history has been, and clamped to sane bounds.
+// raised by however far this agent's own background (mean + k sigma of
+// DangerScore) reaches above the base watch level, within sane bounds.
 func (a *AdaptiveThresholds) Thresholds() (watch, alert float64) {
-	sd := a.stddev()
-	watch = clamp(a.BaseWatch+adaptiveSensitivity*sd, adaptiveMinWatch, adaptiveMaxWatch)
-	alert = clamp(a.BaseAlert+adaptiveSensitivity*sd, adaptiveMinAlert, adaptiveMaxAlert)
+	// Raise a threshold only when the background actually reaches it.
+	// Adding the margin to the base instead made every sensor with any
+	// variance less sensitive, and cost a third of the attack recall on
+	// NSL-KDD (see docs/milestone-11.5-repairs.md).
+	excess := math.Max(0, a.mean+adaptiveSensitivity*a.stddev()-a.BaseWatch)
+	watch = clamp(a.BaseWatch+excess, adaptiveMinWatch, adaptiveMaxWatch)
+	alert = clamp(a.BaseAlert+excess, adaptiveMinAlert, adaptiveMaxAlert)
 	return watch, alert
 }
 

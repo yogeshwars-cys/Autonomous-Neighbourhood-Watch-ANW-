@@ -173,5 +173,8 @@ func (a *Agent) refreshAffordances(id string, now time.Time) {
 	if a.Trust != nil {
 		trust = a.Trust.TrustOf(id)
 	}
-	nb.Affordances = NeighborAffordances(nb, now, a.StaleThreshold, trust)
+	if a.onProbation(id) && trust > initialTrust {
+		trust = initialTrust
+	}
+	nb.Affordances = NeighborAffordances(nb, now, a.staleFor(id), trust)
 }

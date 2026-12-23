@@ -1,6 +1,9 @@
 package agent
 
-import "time"
+import (
+	"sort"
+	"time"
+)
 
 // Neighbor is everything one agent knows about ANOTHER agent. Compare
 // this to State: an agent's own State has a full observation history and
@@ -57,7 +60,7 @@ func (n *NeighborList) Update(hb Heartbeat) {
 		ID:          hb.ID,
 		Status:      hb.Status,
 		DangerScore: hb.DangerScore,
-		LastSeen:    hb.Timestamp,
+		LastSeen:    hb.seen(),
 	}
 	if hb.ActiveEvent != nil {
 		nb.ActiveEventType = hb.ActiveEvent.Type
@@ -66,12 +69,24 @@ func (n *NeighborList) Update(hb Heartbeat) {
 	n.peers[hb.ID] = nb
 }
 
-// All returns every known neighbor. Order is not guaranteed.
+// All returns every known neighbor, ordered by ID. The order matters:
+// cooperation sums floats over this slice, and map order made two agents
+// with identical input drift apart in the last few bits.
 func (n *NeighborList) All() []*Neighbor {
 	out := make([]*Neighbor, 0, len(n.peers))
 	for _, nb := range n.peers {
 		out = append(out, nb)
 	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out
+}
+
+func sortedKeys[V any](m map[string]V) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
 	return out
 }
 
@@ -84,7 +99,7 @@ func (n *NeighborList) Get(id string) (*Neighbor, bool) {
 // DeadPeers returns the IDs of neighbors that haven't been seen within threshold.
 func (n *NeighborList) DeadPeers(threshold time.Duration) []string {
 	var dead []string
-	now := time.Now()
+	now := timeNow()
 	for id, nb := range n.peers {
 		if now.Sub(nb.LastSeen) > threshold {
 			dead = append(dead, id)
@@ -96,7 +111,7 @@ func (n *NeighborList) DeadPeers(threshold time.Duration) []string {
 // AlivePeers returns the IDs of neighbors that are still considered alive.
 func (n *NeighborList) AlivePeers(threshold time.Duration) []string {
 	var alive []string
-	now := time.Now()
+	now := timeNow()
 	for id, nb := range n.peers {
 		if now.Sub(nb.LastSeen) <= threshold {
 			alive = append(alive, id)
@@ -111,7 +126,7 @@ func (n *NeighborList) IsAlive(id string, threshold time.Duration) bool {
 	if !ok {
 		return false
 	}
-	return time.Since(nb.LastSeen) <= threshold
+	return timeSince(nb.LastSeen) <= threshold
 }
 
 // Count returns the number of tracked neighbors.

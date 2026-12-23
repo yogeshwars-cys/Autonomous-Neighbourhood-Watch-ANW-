@@ -3,7 +3,6 @@ package agent
 import (
 	"fmt"
 	"math"
-	"time"
 )
 
 // Tuning constants for the local reasoning. These are deliberately simple
@@ -72,8 +71,15 @@ func (s *State) Observe(obs Observation) {
 	// Surprise is relative, not absolute — see relativeSignal above.
 	signal := relativeSignal(obs.Value, s.Baseline)
 
+	// Accumulate on the danger as it was BEFORE last tick's familiarity
+	// discount. Feeding the discounted value back in would apply the
+	// discount again every tick, far past familiarityMaxDiscount.
+	prev := s.DangerScore
+	if s.MemoryDiscount > 0 {
+		prev = s.undiscountedDanger
+	}
 	s.DangerScore = clamp(
-		s.DangerScore*(1-decayRate)+signal*decayRate,
+		prev*(1-decayRate)+signal*decayRate,
 		0, 1,
 	)
 
@@ -87,35 +93,32 @@ func (s *State) Observe(obs Observation) {
 		s.updateEvents(obs, signal)
 	}
 
-	// Baseline adapts AFTER danger score (and event detection) are
-	// computed against the OLD baseline, so a spike is still seen as a
-	// spike on the tick it happens, not silently absorbed in the same
-	// step.
-	s.Baseline = s.Baseline*(1-baselineAlpha) + obs.Value*baselineAlpha
+	// Baseline adapts only on normal observations (signal < watchThreshold)
+	// AFTER danger score and event detection are computed against the OLD
+	// baseline. Updating the EMA during an active anomaly would absorb a
+	// sustained step shift into "normal" within ~10 ticks.
+	if signal < watchThreshold {
+		s.Baseline = s.Baseline*(1-baselineAlpha) + obs.Value*baselineAlpha
+		s.calmValues = append(s.calmValues, obs.Value)
+		if len(s.calmValues) > uncertaintyWindow {
+			s.calmValues = s.calmValues[1:]
+		}
+	}
 
-	// Objective 7: if adaptive thresholds are enabled, feed this tick's
-	// DangerScore (which Milestone 6's event weighting above may have
-	// already raised — an agent should widen its tolerance in response
-	// to whatever it ultimately considers dangerous, event-boosted or
-	// not) into the volatility tracker BEFORE evaluating status, so a
-	// sudden spike immediately widens tolerance for the tick that
-	// caused it, not one tick later.
-	if s.Adaptive != nil {
+	// Objective 7: track background volatility on normal ticks only
+	// (signal < watchThreshold), so an active sustained anomaly cannot
+	// widen watch/alert thresholds and silence itself.
+	if s.Adaptive != nil && signal < watchThreshold {
 		s.Adaptive.Update(s.DangerScore)
 	}
 
 	// Milestone 7 (Objective 9): familiarity suppression. Applied
 	// AFTER the event fold (updateEvents above) and adaptive
-	// thresholds, so the max-fold cannot silently override it. If the
-	// current anomaly's EventType closely matches what this agent has
-	// seen many times before, apply a bounded discount (up to 40%).
-	//
-	// The suppression is the very last transform on DangerScore before
-	// status evaluation — documented in the M7 design doc as:
-	// "Familiarity discounts the final DangerScore by up to 40%,
-	// applied after event classification."
+	// thresholds, so the max-fold cannot silently override it. Never
+	// suppress EventNovelPattern (unseen threat).
+	s.undiscountedDanger = s.DangerScore
 	s.MemoryDiscount = 0
-	if s.MemorySuppressEnabled && s.LongTerm != nil {
+	if s.MemorySuppressEnabled && s.LongTerm != nil && (s.ActiveEvent == nil || s.ActiveEvent.Type != EventNovelPattern) {
 		currentKind := EventNormal
 		if s.ActiveEvent != nil {
 			currentKind = s.ActiveEvent.Type
@@ -174,7 +177,7 @@ func (s *State) Explain() string {
 	}
 
 	if s.ActiveEvent != nil {
-		base += " | " + s.ActiveEvent.Explain(time.Now())
+		base += " | " + s.ActiveEvent.Explain(timeNow())
 	}
 	return base
 }

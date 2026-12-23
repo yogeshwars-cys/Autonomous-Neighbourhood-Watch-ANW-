@@ -31,7 +31,9 @@ func TestCooperativeAlertPropagation(t *testing.T) {
 	agentA := New("node-a", calmSensor, tick).WithNetwork(commA, []string{addrB}, heartbeat)
 
 	// Agent B: noisy sensor with HIGH spike probability to drive danger up
-	noisySensor := NewSyntheticSensor(10, 1.0, 0.8, 15.0)
+	// Seeded so the first reading is calm: if it is a spike, the spike
+	// level becomes the baseline and B looks normal to itself.
+	noisySensor := NewSeededSyntheticSensor(10, 1.0, 0.8, 15.0, calmFirstSeed(10, 1.0, 0.8, 15.0))
 	agentB := New("node-b", noisySensor, tick).WithNetwork(commB, nil, heartbeat)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -117,5 +119,14 @@ func TestTrustErosionFromDisagreement(t *testing.T) {
 	if trustB >= trustC {
 		t.Errorf("expected trust in disagreeing node-b (%.3f) < trust in agreeing node-c (%.3f)",
 			trustB, trustC)
+	}
+}
+
+// calmFirstSeed finds a seed whose first reading is not a spike.
+func calmFirstSeed(mean, sd, prob, mag float64) int64 {
+	for seed := int64(1); ; seed++ {
+		if NewSeededSyntheticSensor(mean, sd, prob, mag, seed).Read() < mean+mag/2 {
+			return seed
+		}
 	}
 }

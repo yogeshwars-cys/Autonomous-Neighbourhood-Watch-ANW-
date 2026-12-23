@@ -181,6 +181,14 @@ type PendingVerdict struct {
 	AlertedTicks int // ticks the subject carried the Alerted affordance
 	StaleTicks   int // ticks the subject was past StaleThreshold
 
+	// Sensor evidence: ticks the subject's own sensor was read, was at
+	// least watch-grade, was alert-grade, and was alert-grade at the same
+	// moment as each other peer's.
+	SensorSamples int
+	SensorWarm    int
+	SensorHot     int
+	Witnesses     map[EntityID]int
+
 	// Resolved / Verdict are set once, by resolve, after ExpiresAt.
 	Resolved bool
 	Verdict  Verdict
@@ -249,6 +257,9 @@ type Reflector struct {
 	mu   sync.Mutex
 	self EntityID
 
+	// Window is how long a commitment is watched before it is judged.
+	Window time.Duration
+
 	pending  []PendingVerdict
 	resolved []PendingVerdict // bounded tally window, most recent first
 
@@ -292,6 +303,7 @@ const resolvedTallyLimit = 4 * ledgerLimit
 func NewReflector(self EntityID) *Reflector {
 	return &Reflector{
 		self:          self,
+		Window:        verdictWindow,
 		advisoryOnset: make(map[EntityID]advisoryStamp),
 		sightings:     make(map[EntityID]map[EntityID]time.Time),
 	}
@@ -325,7 +337,7 @@ func (r *Reflector) Record(p Plan, eligible []Action, concern Advisory, now time
 		Concern:     concern,
 		Goal:        p.Goal,
 		CommittedAt: now,
-		ExpiresAt:   now.Add(verdictWindow),
+		ExpiresAt:   now.Add(r.Window),
 		Eligible:    elig,
 	})
 	return true
@@ -361,6 +373,61 @@ func (r *Reflector) Observe(alerted map[EntityID]bool, stale map[EntityID]bool, 
 			p.StaleTicks++
 		}
 	}
+}
+
+// ObserveSensors samples what each live peer's OWN sensor reports.
+//
+// The echo guards below exist because belief spreads through
+// cooperation, and in a fully connected mesh they reject everything:
+// every pair of origins is linked. A peer's local DangerScore is not
+// spread by cooperation, so two elevated sensors are two independent
+// observations however well their owners know each other.
+func (r *Reflector) ObserveSensors(danger map[EntityID]float64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for i := range r.pending {
+		p := &r.pending[i]
+		d, ok := danger[p.Subject]
+		if !ok {
+			continue
+		}
+		p.SensorSamples++
+		if d >= watchThreshold {
+			p.SensorWarm++
+		}
+		// Substantiation takes alert-grade readings from both sensors at
+		// the same moment. Anything weaker is met by ordinary noise: two
+		// quiet nodes each see a stray spike in most windows.
+		if d < alertThreshold {
+			continue
+		}
+		p.SensorHot++
+		for id, od := range danger {
+			if id != p.Subject && od >= alertThreshold {
+				if p.Witnesses == nil {
+					p.Witnesses = make(map[EntityID]int)
+				}
+				p.Witnesses[id]++
+			}
+		}
+	}
+}
+
+// sensorOrigins lists who first-hand measured trouble: the subject,
+// then any peer elevated in the same window. A peer's trouble says
+// nothing about the subject unless the subject measured some too.
+func (p PendingVerdict) sensorOrigins() []string {
+	if p.SensorHot < minVerdictSamples {
+		return nil
+	}
+	out := []string{string(p.Subject)}
+	for id, n := range p.Witnesses {
+		if n >= minVerdictSamples {
+			out = append(out, string(id))
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 // NoteAdvisory records when a subject's advisory recommendation last
@@ -488,6 +555,12 @@ func (r *Reflector) judgeLocked(p PendingVerdict, in reflectInputs) (Verdict, st
 			len(origins), p.Subject, names)
 	}
 
+	if sensors := p.sensorOrigins(); len(sensors) >= minIndependentOrigins {
+		return VerdictBorneOut, fmt.Sprintf(
+			"%d sensors were elevated while the concern about %s was live (%v)",
+			len(sensors), p.Subject, sensors)
+	}
+
 	// ── Falsified: first-hand contradiction, not inferred from silence ──
 	// Only a concern that ASSERTED trouble can be contradicted — see
 	// falsifiable().
@@ -495,6 +568,14 @@ func (r *Reflector) judgeLocked(p PendingVerdict, in reflectInputs) (Verdict, st
 		return VerdictFalsified, fmt.Sprintf(
 			"%s stayed live, on-cadence and calm across %d observed tick(s) and nothing substantiated the concern",
 			p.Subject, p.Samples)
+	}
+
+	// An alarm the subject's own sensor never backed, through a whole
+	// window of live contact, was borrowed from someone else.
+	if p.falsifiable() && p.SensorSamples >= minVerdictSamples && p.SensorWarm == 0 && p.StaleTicks == 0 {
+		return VerdictFalsified, fmt.Sprintf(
+			"%s's own sensor stayed calm across %d sample(s), so the alarm had no first-hand basis",
+			p.Subject, p.SensorSamples)
 	}
 
 	// ── Unknown: the honest majority outcome ────────────────────────

@@ -31,6 +31,16 @@ func (a *Agent) WithReflection() *Agent {
 	return a
 }
 
+// WithReflectionWindow sets how long a commitment is watched before it
+// is judged (default verdictWindow), for deployments whose anomalies
+// play out faster or slower than a minute.
+func (a *Agent) WithReflectionWindow(w time.Duration) *Agent {
+	if a.Reflector != nil && w > 0 {
+		a.Reflector.Window = w
+	}
+	return a
+}
+
 // reflectTick runs the per-tick half of reflection: sample first-hand
 // facts about live commitments, and record when advisories changed.
 //
@@ -51,7 +61,7 @@ func (a *Agent) reflectTick(now time.Time) {
 			id := EntityID(nb.ID)
 			known[id] = true
 			alerted[id] = nb.Affordances.Has(Alerted)
-			stale[id] = !a.Neighbors.IsAlive(nb.ID, a.StaleThreshold)
+			stale[id] = !a.peerAlive(nb.ID, now)
 		}
 	}
 
@@ -63,6 +73,19 @@ func (a *Agent) reflectTick(now time.Time) {
 	alerted[self] = a.State.Status == StatusAlert
 
 	a.Reflector.Observe(alerted, stale, known)
+
+	// A peer's DangerScore is its own sensor's opinion, before any
+	// cooperation, so unlike Status it cannot be this agent's alarm
+	// coming back around.
+	if a.Neighbors != nil {
+		danger := make(map[EntityID]float64)
+		for _, nb := range a.Neighbors.All() {
+			if a.peerAlive(nb.ID, now) {
+				danger[EntityID(nb.ID)] = nb.DangerScore
+			}
+		}
+		a.Reflector.ObserveSensors(danger)
+	}
 
 	// Advisory onset feeds the timestamp gate. Recorded here rather
 	// than inside Advise so that Advise stays pure — a property
@@ -79,11 +102,18 @@ func (a *Agent) reflect(now time.Time) int {
 	if a.Reflector == nil {
 		return 0
 	}
-	return a.Reflector.Resolve(reflectInputs{
+	resolved := a.Reflector.Resolve(reflectInputs{
 		Now:             now,
 		Substantiations: a.substantiations(now),
 		Linked:          a.entitiesLinked,
 	})
+	if resolved > 0 && a.Explainer != nil {
+		nowAuto := a.clusterHealth().Autoimmune()
+		for _, pv := range a.Reflector.Resolved() {
+			a.Explainer.ResolveOutcome(pv.Subject, pv.Action, pv.CommittedAt, pv.Verdict, nowAuto)
+		}
+	}
+	return resolved
 }
 
 // ── The echo guards (decision 2 and 7) ──────────────────────────────
@@ -243,10 +273,11 @@ func (a *Agent) clusterHealth() ClusterHealth {
 		return h
 	}
 
+	now := timeNow()
 	staleN, alertedN := 0, 0
 	peerDangers := make([]float64, 0, len(all))
 	for _, nb := range all {
-		if !a.Neighbors.IsAlive(nb.ID, a.StaleThreshold) {
+		if !a.peerAlive(nb.ID, now) {
 			staleN++
 		}
 		if nb.Affordances.Has(Alerted) {
@@ -303,6 +334,15 @@ func (a *Agent) clusterHealth() ClusterHealth {
 	return h
 }
 
+// ClusterHealth returns the current neighbourhood health snapshot, or a
+// zero value when reflection is not enabled.
+func (a *Agent) ClusterHealth() ClusterHealth {
+	if a.Reflector == nil {
+		return ClusterHealth{}
+	}
+	return a.clusterHealth()
+}
+
 // ReflectionSummary renders reflection for NetworkPicture. Empty when
 // reflection was never enabled, so Milestone 1-9 output stays
 // byte-for-byte unchanged.
@@ -310,5 +350,5 @@ func (a *Agent) ReflectionSummary() string {
 	if a.Reflector == nil {
 		return ""
 	}
-	return a.Reflector.Summary(a.clusterHealth(), time.Now())
+	return a.Reflector.Summary(a.clusterHealth(), timeNow())
 }

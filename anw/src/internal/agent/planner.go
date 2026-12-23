@@ -77,6 +77,10 @@ type planInputs struct {
 	// OutboundInWindow is how many heartbeats this agent has sent in the
 	// last planBudgetWindow — GoalConserveBandwidth's predicate.
 	OutboundInWindow int
+
+	// OffDuty marks subjects another agent is responsible for looking
+	// into (Milestone 12). Empty without a task board.
+	OffDuty map[EntityID]bool
 }
 
 // ── Planner ─────────────────────────────────────────────────────────
@@ -576,6 +580,15 @@ func (p *Planner) planForLocked(subject EntityID, goal Goal, haveGoal bool, in p
 	//     reflection needs to tell causing from preceding. Discarding
 	//     them (as returning early did) threw away the denominator of
 	//     every efficacy measurement for free.
+	// Uncertainty about a quiet peer is shared work. An ALERT is not:
+	// everyone who sees one keeps acting on it.
+	if in.OffDuty[subject] && !in.Alerted[subject] {
+		return p.commitLocked(subject, Plan{
+			Subject: subject, Executor: p.self, Goal: goal, Action: ActNone,
+			Explanation: "another agent is on duty for " + string(subject),
+		}, in.Now, incumbent)
+	}
+
 	var eligible []Action
 	for _, a := range actionLadder {
 		if a == ActNone {
@@ -763,6 +776,13 @@ func (p *Planner) Plans() []Plan {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Subject < out[j].Subject })
 	return out
+}
+
+// EscalatedCount returns the number of distinct subjects escalated by this planner.
+func (p *Planner) EscalatedCount() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.escalated)
 }
 
 // ── Action budget (decision 6) ──────────────────────────────────────

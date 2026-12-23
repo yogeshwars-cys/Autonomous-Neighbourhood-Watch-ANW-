@@ -76,6 +76,22 @@ type Heartbeat struct {
 	// it CONCLUDED about an entity, never the facts it concluded from.
 	Corroborations []Corroboration `json:"corroborations,omitempty"`
 
+	// Load and Tasks (Milestone 12) carry spare capacity and a slice of
+	// the sender's task board; Plans (Milestone 13) its view of joint
+	// plans. All are absent unless the sender enabled the capability.
+	Load  *LoadReport  `json:"load,omitempty"`
+	Tasks []TaskRecord `json:"tasks,omitempty"`
+	Plans []PlanMsg    `json:"plans,omitempty"`
+
+	// Lessons (Milestone 14) shares what event shapes turned out to
+	// mean; Org (Milestone 15) the sender's community, role and vote.
+	Lessons []Lesson   `json:"lessons,omitempty"`
+	Org     *OrgReport `json:"org,omitempty"`
+
+	// Key and Sig (Milestone 16) prove who sent this heartbeat.
+	Key []byte `json:"key,omitempty"`
+	Sig []byte `json:"sig,omitempty"`
+
 	// SourceAddr is the UDP address a packet actually arrived from. It
 	// is set locally by Listen() after receipt and is never part of the
 	// wire format (json:"-"). This is deliberate: an agent's reachable
@@ -85,7 +101,24 @@ type Heartbeat struct {
 	// still lie about OTHER peers in KnownPeers — that's a real gap,
 	// left for Objective 5 / the README's "malicious node" experiment.)
 	SourceAddr string `json:"-"`
+
+	// ReceivedAt is this agent's own clock at arrival, set locally like
+	// SourceAddr. Liveness is measured with it because Timestamp is the
+	// SENDER's clock, and two real machines rarely agree on the time.
+	ReceivedAt time.Time `json:"-"`
 }
+
+// seen is when the heartbeat should count as heard.
+func (hb Heartbeat) seen() time.Time {
+	if !hb.ReceivedAt.IsZero() {
+		return hb.ReceivedAt
+	}
+	return hb.Timestamp
+}
+
+// maxDatagram is the largest UDP payload. Heartbeats with a full set of
+// piggybacked fields can pass 4 KB, and a short read buffer drops them.
+const maxDatagram = 65535
 
 // Communicator is an agent's only connection to its peers — the network
 // equivalent of Sensor. Keeping it as an interface means Agent.Run never
@@ -136,7 +169,7 @@ func (c *UDPCommunicator) Listen(ctx context.Context) <-chan Heartbeat {
 	go func() {
 		defer close(out)
 		defer c.conn.Close()
-		buf := make([]byte, 4096)
+		buf := make([]byte, maxDatagram)
 		for {
 			select {
 			case <-ctx.Done():
@@ -163,6 +196,7 @@ func (c *UDPCommunicator) Listen(ctx context.Context) <-chan Heartbeat {
 			// the packet — this is what makes passive discovery (learning
 			// a peer's address just from hearing from them) trustworthy.
 			hb.SourceAddr = addr.String()
+			hb.ReceivedAt = timeNow()
 
 			select {
 			case out <- hb:

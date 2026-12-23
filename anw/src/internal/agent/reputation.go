@@ -45,6 +45,12 @@ func (t *TrustTable) DecayStale(now time.Time) {
 	defer t.mu.Unlock()
 
 	for id, last := range t.lastInteraction {
+		// Measure from the last decay, not the last interaction: this
+		// runs every tick, and re-applying the whole age each time would
+		// erase a reputation in seconds instead of half-lives.
+		if d, ok := t.lastDecay[id]; ok && d.After(last) {
+			last = d
+		}
 		age := now.Sub(last)
 		if age <= 0 {
 			continue
@@ -55,6 +61,7 @@ func (t *TrustTable) DecayStale(now time.Time) {
 			continue
 		}
 		t.scores[id] = current*factor + initialTrust*(1-factor)
+		t.lastDecay[id] = now
 	}
 }
 
@@ -77,7 +84,7 @@ func (t *TrustTable) ReputationTrace(id string) string {
 	disagree := t.disagreements[id]
 	lastSeen := "never"
 	if last, ok := t.lastInteraction[id]; ok {
-		lastSeen = trimFloat(time.Since(last).Seconds()) + "s ago"
+		lastSeen = trimFloat(timeSince(last).Seconds()) + "s ago"
 	}
 
 	return fmt.Sprintf("%s: trust=%.3f (%d agree / %d disagree, last interaction %s)",

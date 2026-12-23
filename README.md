@@ -145,4 +145,17 @@ The insights gained here may later be applied to distributed monitoring, cyber d
 
 # Repository Status
 
-🚧 Research in progress.
+🚧 Research in progress. Milestones 1 to 17 are implemented. Milestone 17 has been run as separate processes on one PC, not yet on separate machines.
+
+| Milestone | Document | Outcome |
+|---|---|---|
+| 11.5 Repairs | [doc](docs/milestone-11.5-repairs.md) | Fixed faults in M5 to M11 found by measuring them |
+| 12 Task allocation | [doc](docs/milestone-12-tasks.md) | All work finishes when 3 of 10 agents crash |
+| 13 Collaborative planning | [doc](docs/milestone-13-joint-plans.md) | No contradictory plans, even across a network split |
+| 14 Collective learning | [doc](docs/milestone-14-collective-learning.md) | Safe, but no proven benefit from sharing yet |
+| 15 Self organization | [doc](docs/milestone-15-self-organization.md) | New leader 1.3 s after the old one dies |
+| 16 Adversarial resilience | [doc](docs/milestone-16-adversarial-resilience.md) | Resists impersonation, replay, fake nodes and task hoarding |
+| 17 Deployment | [doc](docs/milestone-17-deployment.md) | `anwd` agrees on and repairs a dead service |
+
+Next: [AMOEBA](docs/amoeba/PLAN.md), the successor framework.
+# yogeshwars-cys

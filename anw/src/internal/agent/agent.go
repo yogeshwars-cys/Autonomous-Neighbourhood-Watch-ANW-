@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"log"
@@ -118,6 +119,36 @@ type Agent struct {
 	// learning from a broken measurement does not notice the measurement
 	// is broken.
 	Reflector *Reflector
+
+	// SelfHeal (Self-healing layer for M1-10) adds tiered liveness
+	// (Alive/Silent/Dead with adaptive per-peer windows), re-admission
+	// probation after Dead recovery, and uncertainty-weighted peer
+	// influence. Nil by default so behaviour is unchanged unless
+	// WithSelfHealing() is called.
+	SelfHeal *SelfHealing
+
+	// Explainer (Milestone 11 / Objective 13) maintains chronological
+	// bitplane trace slices, human decision-tree traversal logs,
+	// autoimmunity peer audits, and a bounded outcome-guided action bias.
+	// Nil by default so M1-M10 behaviour is unchanged.
+	Explainer *Explainer
+
+	// Board (Milestone 12) is the shared task board, Council (Milestone
+	// 13) the joint plans, Guard (Milestone 16) the defences against
+	// dishonest peers. Each is nil until enabled.
+	Board   *Board
+	Council *Council
+	Guard   *Guard
+
+	// Lessons (Milestone 14) is collective experience, Org (Milestone
+	// 15) this agent's place in a self-organised community.
+	Lessons *LessonBook
+	Org     *Organization
+
+	// OnTick, if non-nil, is invoked at the end of each sense tick on
+	// the Agent.Run goroutine after reflectTick. Intended for test and
+	// benchmark harnesses so state reads happen on the agent's own loop.
+	OnTick func(a *Agent, now time.Time)
 
 	// Corroborations holds peer replies to this agent's corroboration
 	// requests, keyed by the entity asked about. Second-hand by
@@ -343,7 +374,11 @@ func (a *Agent) Run(ctx context.Context) {
 		// sense tick. A verdict is about a window that has closed, so
 		// judging more often than the window rolls would just re-ask a
 		// question whose answer cannot have changed.
-		reflectTicker := time.NewTicker(reflectionInterval)
+		every := reflectionInterval
+		if w := a.Reflector.Window / 2; w < every {
+			every = w
+		}
+		reflectTicker := time.NewTicker(every)
 		defer reflectTicker.Stop()
 		reflectC = reflectTicker.C
 	}
@@ -356,22 +391,7 @@ func (a *Agent) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case t := <-senseTicker.C:
-			a.State.Observe(Observation{
-				Timestamp: t,
-				Value:     a.Sensor.Read(),
-			})
-			a.cooperate()
-			a.act()
-			a.recordMemory()
-			// Milestone 9: planning runs LAST on the sense tick,
-			// because the one-way pipeline means it reads what every
-			// step above it just concluded and writes back to none of
-			// them.
-			a.plan()
-			// Milestone 10: reflection samples first-hand facts about
-			// live commitments AFTER planning, so a commitment made
-			// this tick starts accumulating observations immediately.
-			a.reflectTick(t)
+			a.StepSense(t)
 		case <-heartbeatC:
 			a.broadcastHeartbeat()
 		case <-failureCheckC:
@@ -379,9 +399,7 @@ func (a *Agent) Run(ctx context.Context) {
 		case <-pictureC:
 			log.Print(a.NetworkPicture())
 		case t := <-reflectC:
-			if n := a.reflect(t); n > 0 {
-				log.Printf("[%s] reflection: resolved %d commitment(s)", a.State.ID, n)
-			}
+			a.StepReflect(t)
 		case hb, ok := <-incoming:
 			if !ok {
 				incoming = nil // communicator shut down; stop selecting on it
@@ -392,8 +410,59 @@ func (a *Agent) Run(ctx context.Context) {
 	}
 }
 
+// The Step methods are the bodies of Run's select loop, exported so a
+// simulator can drive an agent without goroutines or wall-clock timers.
+// Run is the only production caller.
+
+// StepSense performs one observe, cooperate, act, plan, reflect cycle.
+func (a *Agent) StepSense(t time.Time) {
+	a.State.Observe(Observation{
+		Timestamp: t,
+		Value:     a.Sensor.Read(),
+	})
+	a.cooperate()
+	a.applyLessons(t)
+	a.ownAuthority()
+	a.act()
+	a.recordMemory()
+	// Milestone 9: planning runs LAST on the sense tick, because the
+	// one-way pipeline means it reads what every step above it just
+	// concluded and writes back to none of them.
+	a.plan()
+	a.stepOrg(t)
+	a.stepPlans(t)
+	a.stepTasks(t)
+	// Milestone 10: reflection samples first-hand facts about live
+	// commitments AFTER planning, so a commitment made this tick starts
+	// accumulating observations immediately.
+	a.reflectTick(t)
+	if a.OnTick != nil {
+		a.OnTick(a, t)
+	}
+}
+
+// StepHeartbeat sends one heartbeat to every known peer.
+func (a *Agent) StepHeartbeat() { a.broadcastHeartbeat() }
+
+// StepLiveness re-evaluates which peers are alive.
+func (a *Agent) StepLiveness() { a.checkNeighborLiveness() }
+
+// StepReflect judges commitments whose window has closed.
+func (a *Agent) StepReflect(t time.Time) {
+	if n := a.reflect(t); n > 0 {
+		log.Printf("[%s] reflection: resolved %d commitment(s)", a.State.ID, n)
+	}
+}
+
+// Deliver hands one received heartbeat to the agent.
+func (a *Agent) Deliver(hb Heartbeat) { a.receiveHeartbeat(hb) }
+
 func (a *Agent) checkNeighborLiveness() {
-	now := time.Now()
+	if a.SelfHeal != nil {
+		a.checkNeighborLivenessTiered(timeNow())
+		return
+	}
+	now := timeNow()
 	dead := a.Neighbors.DeadPeers(a.StaleThreshold)
 	deadMap := make(map[string]bool)
 	for _, id := range dead {
@@ -409,7 +478,7 @@ func (a *Agent) checkNeighborLiveness() {
 		if !a.lastKnownDead[id] {
 			lastSeenStr := "never"
 			if nb, ok := a.Neighbors.Get(id); ok {
-				lastSeenStr = fmt.Sprintf("%.1fs ago", time.Since(nb.LastSeen).Seconds())
+				lastSeenStr = fmt.Sprintf("%.1fs ago", timeSince(nb.LastSeen).Seconds())
 			}
 			log.Printf("[%s] ☠ peer %s is UNREACHABLE (last seen %s)", a.State.ID, id, lastSeenStr)
 			a.lastKnownDead[id] = true
@@ -453,15 +522,24 @@ func (a *Agent) checkNeighborLiveness() {
 // currently in AddressBook (everyone discovered since). That union is
 // what lets the target list grow over time without anyone editing it.
 func (a *Agent) broadcastHeartbeat() {
-	now := time.Now()
+	now := timeNow()
 
 	// Milestone 9: ActThrottleGossip is self-limiting — the only peer
 	// it can inconvenience is this one. Skipping the send entirely
 	// (rather than sending a smaller packet) is what makes the action
 	// actually reduce outbound rate, which is the only thing
 	// GoalConserveBandwidth measures.
-	if a.Planner != nil && a.Planner.Throttled(now) {
-		return
+	throttled := a.Planner != nil && a.Planner.Throttled(now)
+	if throttled {
+		// Total silence outlasts the peers' patience and gets a healthy
+		// agent declared dead, so with self-healing on, a throttled agent
+		// still sends a bare "I am alive" at half the stale threshold.
+		if a.SelfHeal == nil {
+			return
+		}
+		if n := len(a.outboundLog); n > 0 && now.Sub(a.outboundLog[n-1]) < a.StaleThreshold/2 {
+			return
+		}
 	}
 
 	hb := Heartbeat{
@@ -469,9 +547,24 @@ func (a *Agent) broadcastHeartbeat() {
 		Status:      a.State.Status.String(),
 		DangerScore: a.State.DangerScore,
 		Timestamp:   now,
-		KnownPeers:  a.AddressBook.All(),
-		Events:      a.gossipPayload(),
 		ActiveEvent: a.activeEventSummary(),
+	}
+	if !throttled {
+		hb.KnownPeers = a.AddressBook.All()
+		hb.Events = a.gossipPayload()
+	}
+	if a.Board != nil {
+		load := a.Board.load(a.State.ID)
+		hb.Load, hb.Tasks = &load, a.Board.taskGossip()
+	}
+	if a.Lessons != nil {
+		hb.Lessons = a.Lessons.gossip(a.State.ID)
+	}
+	if a.Org != nil {
+		hb.Org = a.orgReport()
+	}
+	if a.Council != nil {
+		hb.Plans = a.Council.planGossip()
 	}
 	if a.Planner != nil {
 		hb.CorroborationRequests = a.Planner.drainCorroborationRequests()
@@ -486,6 +579,10 @@ func (a *Agent) broadcastHeartbeat() {
 
 	a.outboundLog = append(a.outboundLog, now)
 
+	if a.Guard != nil {
+		a.Guard.sign(&hb)
+	}
+
 	targets := make(map[string]bool)
 	for _, addr := range a.Seeds {
 		targets[addr] = true
@@ -494,7 +591,7 @@ func (a *Agent) broadcastHeartbeat() {
 		targets[addr] = true
 	}
 
-	for addr := range targets {
+	for _, addr := range sortedKeys(targets) {
 		if err := a.Communicator.Send(addr, hb); err != nil {
 			log.Printf("[%s] could not reach %s: %v", a.State.ID, addr, err)
 		}
@@ -517,12 +614,28 @@ func (a *Agent) broadcastHeartbeat() {
 // neighbor's danger score still cannot influence this agent's own —
 // that remains Objective 4 (Cooperation), not yet built.
 func (a *Agent) receiveHeartbeat(hb Heartbeat) {
+	now := timeNow()
+	if a.Guard != nil {
+		if hb.ID == a.State.ID && bytes.Equal(hb.Key, a.Guard.id.Public) {
+			return // our own heartbeat: this agent is on its own seed list
+		}
+		if why := a.Guard.admit(a.State.ID, hb, now); why != "" {
+			a.Guard.Rejected[why]++
+			return
+		}
+	}
+	if a.SelfHeal != nil && hb.ID != a.State.ID {
+		var prevLastSeen time.Time
+		if prev, ok := a.Neighbors.Get(hb.ID); ok {
+			prevLastSeen = prev.LastSeen
+		}
+		a.SelfHeal.noteHeartbeat(a, hb.ID, hb.seen(), prevLastSeen, now)
+	}
 	a.Neighbors.Update(hb)
 
 	// Milestone 8, Phase 0: Update above replaced the whole Neighbor
 	// struct, so the affordance bits have to be recomputed now rather
 	// than left on the discarded value.
-	now := time.Now()
 	a.refreshAffordances(hb.ID, now)
 
 	// Milestone 8, Phase 1: read the SAME bytes a second way. Nothing
@@ -549,6 +662,13 @@ func (a *Agent) receiveHeartbeat(hb Heartbeat) {
 		if peerID == a.State.ID {
 			continue // don't add ourselves to our own address book
 		}
+		if a.Guard != nil {
+			// Hearsay never replaces an address learned from the peer
+			// itself, and cannot fill the book without limit.
+			if _, have := a.AddressBook.Get(peerID); have || a.AddressBook.Count() >= maxKnownAddresses {
+				continue
+			}
+		}
 		if isNew := a.AddressBook.Add(peerID, peerAddr); isNew {
 			log.Printf("[%s] discovered new peer %s at %s (via gossip from %s)",
 				a.State.ID, peerID, peerAddr, hb.ID)
@@ -568,6 +688,12 @@ func (a *Agent) receiveHeartbeat(hb Heartbeat) {
 		}
 	}
 	a.ingestCorroborations(hb.Corroborations)
+	if hb.ID != a.State.ID {
+		a.receiveTasks(hb, now)
+		a.receivePlans(hb, now)
+		a.receiveLessons(hb)
+		a.receiveOrg(hb, now)
+	}
 
 	eventNote := ""
 	if hb.ActiveEvent != nil {
@@ -585,7 +711,7 @@ func (a *Agent) activeEventSummary() *EventSummary {
 	if a.State.ActiveEvent == nil {
 		return nil
 	}
-	return a.State.ActiveEvent.Summary(time.Now())
+	return a.State.ActiveEvent.Summary(timeNow())
 }
 
 // act is deliberately the only place that does anything visible to the
@@ -630,13 +756,19 @@ func (a *Agent) cooperate() {
 	// Objective 7: let reputation for peers we haven't heard agreement/
 	// disagreement from in a while relax back toward neutral, before
 	// this tick's fresh signals (if any) reinforce it further below.
-	a.Trust.DecayStale(time.Now())
+	a.Trust.DecayStale(timeNow())
 
 	// Milestone 8: the world model refreshes on the SAME cadence
 	// DecayStale already runs at, and before the early return below — a
 	// graph still holding facts about peers that have all gone silent
 	// must keep decaying them, not freeze at whatever it last believed.
-	a.updateWorld(time.Now())
+	a.updateWorld(timeNow())
+
+	if a.SelfHeal != nil {
+		u := a.State.localUncertainty()
+		a.State.LocalUncertainty = u
+		a.State.EffectiveLocalWeight = effectiveLocalWeight(u)
+	}
 
 	all := a.Neighbors.All()
 	if len(all) == 0 {
@@ -651,7 +783,7 @@ func (a *Agent) cooperate() {
 	// peer's INFLUENCE without rewriting this agent's stated opinion of
 	// it, which is decision 7's ownership rule applied to the one
 	// action that could most easily have violated it.
-	now := time.Now()
+	now := timeNow()
 	peers := make([]PeerSignal, 0, len(all))
 	for _, nb := range all {
 		if a.Planner != nil && a.Planner.Quarantined(EntityID(nb.ID), now) {
@@ -660,10 +792,12 @@ func (a *Agent) cooperate() {
 		peers = append(peers, PeerSignal{
 			ID:          nb.ID,
 			DangerScore: nb.DangerScore,
-			Live:        a.Neighbors.IsAlive(nb.ID, a.StaleThreshold),
+			Live:        a.peerAlive(nb.ID, now),
 			EventType:   nb.ActiveEventType,
+			Probation:   a.onProbation(nb.ID),
 		})
 	}
+	a.shareNewcomerWeight(peers, now)
 	if len(peers) == 0 {
 		return // every known peer is quarantined — fall back to local reasoning
 	}
@@ -679,7 +813,11 @@ func (a *Agent) cooperate() {
 	if a.State.ActiveEvent != nil {
 		selfEventType = a.State.ActiveEvent.Type.String()
 	}
-	a.State.CooperativeDanger = CooperateWithEvent(a.State.DangerScore, peers, a.Trust, selfEventType)
+	if a.SelfHeal != nil {
+		a.State.CooperativeDanger = CooperateWithEventWeighted(a.State.DangerScore, a.State.EffectiveLocalWeight, peers, a.Trust, selfEventType)
+	} else {
+		a.State.CooperativeDanger = CooperateWithEvent(a.State.DangerScore, peers, a.Trust, selfEventType)
+	}
 
 	// Re-evaluate status against the cooperative score instead of just
 	// the local score — this is the moment where peer influence actually
@@ -742,7 +880,7 @@ func (a *Agent) recordMemory() {
 	}
 	now := a.State.LastUpdated
 	if now.IsZero() {
-		now = time.Now()
+		now = timeNow()
 	}
 
 	curr := a.State.Status
@@ -821,7 +959,7 @@ func (a *Agent) currentEventType() EventType {
 // relayQueueLimit, so nothing is silently lost, just delayed to the
 // next heartbeat if the combined payload had to be trimmed.
 func (a *Agent) gossipPayload() []EpisodeDigest {
-	own := SelectForGossip(a.State.ID, a.Memory, time.Now())
+	own := SelectForGossip(a.State.ID, a.Memory, timeNow())
 
 	relay := a.relayQueue
 	if len(relay) > maxRelayEvents {
@@ -872,7 +1010,7 @@ func (a *Agent) ingestEvents(digests []EpisodeDigest) {
 func (a *Agent) NetworkPicture() string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "[%s] NETWORK PICTURE\n", a.State.ID)
-	fmt.Fprintf(&b, "  own memory: %s\n", a.Memory.Summary(time.Now()))
+	fmt.Fprintf(&b, "  own memory: %s\n", a.Memory.Summary(timeNow()))
 
 	if len(a.PeerEvents) == 0 {
 		b.WriteString("  no peer events heard yet\n")
@@ -896,7 +1034,7 @@ func (a *Agent) NetworkPicture() string {
 	// Omitted entirely for an agent that never called WithWorldModel, so
 	// Milestone 1-7 output is byte-for-byte unchanged.
 	if a.World != nil {
-		now := time.Now()
+		now := timeNow()
 		for _, line := range strings.Split(a.World.Summary(now), "\n") {
 			fmt.Fprintf(&b, "  %s\n", line)
 		}
@@ -914,11 +1052,32 @@ func (a *Agent) NetworkPicture() string {
 		}
 	}
 
+	for _, s := range []string{a.TaskSummary(), a.PlansSummary(), a.LessonSummary(), a.OrgSummary(), a.GuardSummary()} {
+		if s != "" {
+			fmt.Fprintf(&b, "%s\n", s)
+		}
+	}
+
 	// Milestone 10: reflection last, because it is the top of the
 	// pipeline and reads everything above it.
 	if a.Reflector != nil {
 		for _, line := range strings.Split(a.ReflectionSummary(), "\n") {
 			fmt.Fprintf(&b, "  %s\n", line)
+		}
+	}
+
+	// Milestone 11: autoimmunity peer audit and latest decision tree trace.
+	if a.Explainer != nil {
+		for _, line := range strings.Split(a.AutoimmunityAudit(), "\n") {
+			fmt.Fprintf(&b, "  %s\n", line)
+		}
+		if tr := a.Explainer.Traces(); len(tr) > 0 {
+			last := tr[len(tr)-1]
+			fmt.Fprintf(&b, "  LATEST TRACE #%d (%s -> %s, outcome=%s, mask=%s):\n",
+				last.ID, last.Subject, last.Action, last.Outcome, last.Mask)
+			for _, line := range strings.Split(last.TreeLog, "\n") {
+				fmt.Fprintf(&b, "    %s\n", line)
+			}
 		}
 	}
 

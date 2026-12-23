@@ -38,14 +38,20 @@ func (a *Agent) plan() {
 	if a.Planner == nil {
 		return
 	}
-	now := time.Now()
-	plans := a.Planner.Plan(a.planInputs(now))
+	now := timeNow()
+	in := a.planInputs(now)
+	plans := a.Planner.Plan(in)
 
 	subjects := make([]EntityID, 0, len(plans))
 	for id := range plans {
 		subjects = append(subjects, id)
 	}
 	sort.Slice(subjects, func(i, j int) bool { return subjects[i] < subjects[j] })
+
+	var health ClusterHealth
+	if a.Explainer != nil {
+		health = a.ClusterHealth()
+	}
 
 	for _, id := range subjects {
 		p := plans[id]
@@ -59,7 +65,95 @@ func (a *Agent) plan() {
 		if a.Reflector != nil && p.Action != ActNone && p.Committed.Equal(now) {
 			a.Reflector.Record(p, p.Eligible, a.Advise(p.Subject), now)
 		}
+
+		if a.Explainer != nil && p.Action != ActNone {
+			bp := a.projectTickBitplane(p, in, health, now)
+			if p.Committed.Equal(now) {
+				treeLog := a.buildDecisionTreeLog(p, in, bp, now)
+				a.Explainer.RecordDecision(p, bp, treeLog, health.Autoimmune(), health.AlertedFraction)
+			} else {
+				a.Explainer.NoteTickBitplane(bp)
+			}
+		}
 	}
+}
+
+func (a *Agent) projectTickBitplane(p Plan, in planInputs, health ClusterHealth, now time.Time) uint64 {
+	var aff AffordanceFlags
+	if a.Neighbors != nil {
+		if nb, ok := a.Neighbors.Get(string(p.Subject)); ok {
+			aff = nb.Affordances
+		}
+	}
+	evType := EventNormal
+	if a.State.ActiveEvent != nil {
+		evType = a.State.ActiveEvent.Type
+	}
+	rawAdv := in.Advisories[p.Subject]
+	effAdv, _ := in.effectiveAdvisory(p.Subject)
+
+	shStats := a.SelfHealStats()
+	return ProjectBitplane(BitplaneInputs{
+		SelfStatus:        a.State.Status,
+		EventType:         evType,
+		LocalUncertainty:  a.State.LocalUncertainty,
+		SubjectAffordance: aff,
+		Goal:              p.Goal,
+		Action:            p.Action,
+		FirstHand:         in.FirstHand[p.Subject],
+		Probation:         a.onProbation(string(p.Subject)),
+		Quarantined:       a.Planner != nil && a.Planner.Quarantined(p.Subject, now),
+		Autoimmune:        health.Autoimmune(),
+		SelfOutlier:       health.SelfOutlier(),
+		SilentPeers:       shStats.Silences,
+		DeadPeers:         shStats.Deaths,
+		RawAdvisory:       rawAdv.Recommendation,
+		EffectiveAdvisory: effAdv.Recommendation,
+		Throttled:         a.Planner != nil && a.Planner.Throttled(now),
+	})
+}
+
+func (a *Agent) buildDecisionTreeLog(p Plan, in planInputs, bp uint64, now time.Time) string {
+	rawAdv := in.Advisories[p.Subject]
+	effAdv, _ := in.effectiveAdvisory(p.Subject)
+	trust := in.Trust[p.Subject]
+	trustTrace := "no trust table"
+	peerU := 1.0
+	if a.Trust != nil {
+		trustTrace = a.Trust.ReputationTrace(string(p.Subject))
+		peerU = a.Trust.Uncertainty(string(p.Subject))
+	}
+	liveness := "UNKNOWN"
+	if a.Neighbors != nil {
+		if a.peerAlive(string(p.Subject), now) {
+			liveness = "ALIVE"
+		} else {
+			liveness = "SILENT/DEAD"
+		}
+	}
+	matchSummary := "match=none"
+	if m, dist, ok := a.Explainer.NearestMatch([]uint64{bp}); ok {
+		matchSummary = fmt.Sprintf("match=#%d dist=%d outcome=%s", m.ID, dist, m.Outcome)
+	}
+	return FormatDecisionTree(TreeLogInputs{
+		AgentID:      a.State.ID,
+		Plan:         p,
+		RawAdv:       rawAdv,
+		EffAdv:       effAdv,
+		Trust:        trust,
+		TrustTrace:   trustTrace,
+		PeerU:        peerU,
+		Liveness:     liveness,
+		Probation:    a.onProbation(string(p.Subject)),
+		FirstHand:    in.FirstHand[p.Subject],
+		Throttled:    a.Planner != nil && a.Planner.Throttled(now),
+		Quarantined:  a.Planner != nil && a.Planner.Quarantined(p.Subject, now),
+		LocalU:       a.State.LocalUncertainty,
+		LocalW:       a.State.EffectiveLocalWeight,
+		ActionBias:   a.Explainer.ActionBias(p.Action),
+		Bitplane:     bp,
+		MatchSummary: matchSummary,
+	})
 }
 
 // planInputs extracts the read-only snapshot the planner reasons over.
@@ -102,12 +196,23 @@ func (a *Agent) planInputs(now time.Time) planInputs {
 		} else {
 			in.Trust[id] = initialTrust
 		}
+		if a.onProbation(string(id)) && in.Trust[id] > initialTrust {
+			in.Trust[id] = initialTrust
+		}
 		if nb, ok := a.Neighbors.Get(string(id)); ok {
 			in.Alerted[id] = nb.Affordances.Has(Alerted)
 		}
 	}
 	if a.State.Status == StatusAlert {
 		in.Alerted[self] = true
+	}
+	if a.Board != nil && a.Board.Rate > 0 {
+		in.OffDuty = make(map[EntityID]bool)
+		for _, id := range in.Entities {
+			if id != self && !a.onDuty(id, now) {
+				in.OffDuty[id] = true
+			}
+		}
 	}
 
 	return in
@@ -284,7 +389,7 @@ func (a *Agent) PlanSummary() string {
 		return "  plans: none (nothing to plan about yet)"
 	}
 
-	now := time.Now()
+	now := timeNow()
 	var b strings.Builder
 	b.WriteString("  plans:")
 	for _, p := range plans {

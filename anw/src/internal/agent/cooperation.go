@@ -89,6 +89,7 @@ type TrustTable struct {
 	//   "how much," these answer "why" — a two-sentence audit trail
 	//   instead of one opaque float.
 	lastInteraction map[string]time.Time
+	lastDecay       map[string]time.Time
 	agreements      map[string]int
 	disagreements   map[string]int
 }
@@ -97,6 +98,7 @@ func NewTrustTable() *TrustTable {
 	return &TrustTable{
 		scores:          make(map[string]float64),
 		lastInteraction: make(map[string]time.Time),
+		lastDecay:       make(map[string]time.Time),
 		agreements:      make(map[string]int),
 		disagreements:   make(map[string]int),
 	}
@@ -153,7 +155,7 @@ func (t *TrustTable) Reinforce(id string, peerDanger, cooperativeScore float64) 
 	// reputationCrossover is the same break-even point the delta formula
 	// above already implies (trustGain/(trustGain+trustLoss)) — below it,
 	// this interaction counted as agreement; at or above it, disagreement.
-	t.lastInteraction[id] = time.Now()
+	t.lastInteraction[id] = timeNow()
 	if normalizedGap < reputationCrossover {
 		t.agreements[id]++
 	} else {
@@ -233,6 +235,22 @@ func (t *TrustTable) Snapshot() map[string]float64 {
 	return out
 }
 
+// Agreements returns the recorded agreement count for a peer.
+func (t *TrustTable) Agreements(id string) int {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.agreements[id]
+}
+
+// Uncertainty returns epistemic uncertainty over a peer's trustworthiness
+// based on total interaction evidence: k / (k + agreements + disagreements).
+func (t *TrustTable) Uncertainty(id string) float64 {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	total := t.agreements[id] + t.disagreements[id]
+	return float64(peerUncertaintyK) / float64(peerUncertaintyK+total)
+}
+
 // ── PeerSignal ──────────────────────────────────────────────────────
 
 // PeerSignal is the cooperation module's view of one peer — decoupled
@@ -252,15 +270,24 @@ type PeerSignal struct {
 	// like Cooperate always has — no event-type signal, danger-score
 	// agreement only.
 	EventType string
+
+	// Probation (self-healing layer) indicates the peer recently
+	// returned from Dead and carries reduced cooperation weight
+	// (probationWeight) until re-admitted. Zero value preserves legacy
+	// weighting.
+	Probation bool
+
+	// Scale (Milestone 16) multiplies the peer's weight. Zero, the value
+	// every earlier caller leaves it at, means unscaled.
+	Scale float64
 }
 
 // ── Cooperative scoring ─────────────────────────────────────────────
 
-// CooperativeDangerScore blends the agent's local danger score with
-// trust-weighted peer signals. Dead peers are excluded entirely.
-// If no live peers exist, the local score is returned unchanged —
-// cooperation degrades gracefully to independent reasoning.
-func CooperativeDangerScore(local float64, peers []PeerSignal, trust *TrustTable) float64 {
+// CooperativeDangerScoreWeighted blends the agent's local danger score
+// with trust-weighted peer signals using an explicit localWeight,
+// down-weighting peers currently on re-admission probation.
+func CooperativeDangerScoreWeighted(local, localWeight float64, peers []PeerSignal, trust *TrustTable) float64 {
 	var totalWeight float64
 	var weightedSum float64
 
@@ -269,6 +296,12 @@ func CooperativeDangerScore(local float64, peers []PeerSignal, trust *TrustTable
 			continue
 		}
 		w := trust.TrustOf(p.ID)
+		if p.Probation {
+			w *= probationWeight
+		}
+		if p.Scale > 0 {
+			w *= p.Scale
+		}
 		totalWeight += w
 		weightedSum += w * p.DangerScore
 	}
@@ -278,7 +311,15 @@ func CooperativeDangerScore(local float64, peers []PeerSignal, trust *TrustTable
 	}
 
 	peerSignal := weightedSum / totalWeight
-	return LocalWeight*local + (1-LocalWeight)*peerSignal
+	return localWeight*local + (1-localWeight)*peerSignal
+}
+
+// CooperativeDangerScore blends the agent's local danger score with
+// trust-weighted peer signals. Dead peers are excluded entirely.
+// If no live peers exist, the local score is returned unchanged —
+// cooperation degrades gracefully to independent reasoning.
+func CooperativeDangerScore(local float64, peers []PeerSignal, trust *TrustTable) float64 {
+	return CooperativeDangerScoreWeighted(local, LocalWeight, peers, trust)
 }
 
 // Cooperate computes the cooperative danger score AND reinforces trust
@@ -294,14 +335,10 @@ func Cooperate(local float64, peers []PeerSignal, trust *TrustTable) float64 {
 	return CooperateWithEvent(local, peers, trust, "")
 }
 
-// CooperateWithEvent (Milestone 6) is Cooperate plus event-type-aware
-// trust reinforcement: selfEventType is THIS agent's own current active
-// event type (EventType.String() form, or "" if none/disabled). Agent's
-// cooperate() (agent.go) is the one real caller; exported so
-// cooperation_test.go / integration_test.go can exercise it directly
-// without spinning up a full networked Agent.
-func CooperateWithEvent(local float64, peers []PeerSignal, trust *TrustTable, selfEventType string) float64 {
-	score := CooperativeDangerScore(local, peers, trust)
+// CooperateWithEventWeighted is CooperateWithEvent using an explicit
+// localWeight for uncertainty-adjusted peer influence.
+func CooperateWithEventWeighted(local, localWeight float64, peers []PeerSignal, trust *TrustTable, selfEventType string) float64 {
+	score := CooperativeDangerScoreWeighted(local, localWeight, peers, trust)
 
 	for _, p := range peers {
 		if !p.Live {
@@ -311,6 +348,16 @@ func CooperateWithEvent(local float64, peers []PeerSignal, trust *TrustTable, se
 	}
 
 	return score
+}
+
+// CooperateWithEvent (Milestone 6) is Cooperate plus event-type-aware
+// trust reinforcement: selfEventType is THIS agent's own current active
+// event type (EventType.String() form, or "" if none/disabled). Agent's
+// cooperate() (agent.go) is the one real caller; exported so
+// cooperation_test.go / integration_test.go can exercise it directly
+// without spinning up a full networked Agent.
+func CooperateWithEvent(local float64, peers []PeerSignal, trust *TrustTable, selfEventType string) float64 {
+	return CooperateWithEventWeighted(local, LocalWeight, peers, trust, selfEventType)
 }
 
 // ExplainCooperation returns a human-readable explanation of the

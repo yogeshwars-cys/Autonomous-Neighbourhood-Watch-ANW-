@@ -504,8 +504,11 @@ func TestReflectionStaysBoundedUnderSustainedLoad(t *testing.T) {
 		at := base.Add(time.Duration(round) * time.Second)
 		for p := 0; p < 12; p++ {
 			a.receiveHeartbeat(Heartbeat{
+				// An echo: alarmed status, calm sensor. (Alert-grade
+				// DangerScore on many peers is real evidence; see
+				// TestSensorEvidenceCanJudgeInAFullyConnectedMesh.)
 				ID: "peer-" + string(rune('a'+p)), Status: "ALERT",
-				DangerScore: 0.9, Timestamp: at,
+				DangerScore: 0.1, Timestamp: at,
 			})
 		}
 		a.State.Observe(Observation{Timestamp: at, Value: 40})
@@ -523,11 +526,11 @@ func TestReflectionStaysBoundedUnderSustainedLoad(t *testing.T) {
 		t.Errorf("resolved tally holds %d, limit %d", n, resolvedTallyLimit)
 	}
 
-	// And the honesty check must be meaningful, not silently perfect.
+	// An echo may be exposed as baseless or left undecided, but never
+	// mistaken for confirmation.
 	acc := a.Reflector.Accuracy()
-	total := acc.BorneOut + acc.Falsified + acc.Unknown + acc.Dropped
-	if total > 0 && acc.AbstentionRate == 0 {
-		t.Error("every commitment resolved confidently under load — the substantiation gates are reading echo")
+	if acc.BorneOut > 0 {
+		t.Error("alarms no sensor backed were counted as borne out: the gates are reading echo")
 	}
 	t.Logf("under load: %d borne / %d falsified / %d unknown / %d dropped (abstention %.1f%%)",
 		acc.BorneOut, acc.Falsified, acc.Unknown, acc.Dropped, acc.AbstentionRate*100)

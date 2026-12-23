@@ -117,12 +117,25 @@ type State struct {
 	// for visibility in Explain().
 	MemoryDiscount float64
 
+	// undiscountedDanger is DangerScore before the familiarity discount,
+	// the value next tick's accumulation starts from.
+	undiscountedDanger float64
+
+	// calmValues are the latest readings that looked normal, the sample
+	// localUncertainty measures sensor noise on.
+	calmValues []float64
+
 	// LongTerm (Milestone 7) is the agent's aggregated statistical
 	// memory — running Welford stats per EventType and a periodic
 	// pattern detector. Nil by default; set by Agent.WithMemorySuppress()
 	// (which also sets MemorySuppressEnabled). Observe() checks both
 	// fields before consulting it.
 	LongTerm *LongTermSummary
+
+	// Self-healing layer diagnostics: set only when Agent.WithSelfHealing()
+	// is enabled; zero otherwise.
+	LocalUncertainty     float64
+	EffectiveLocalWeight float64
 }
 
 const historyLimit = 50

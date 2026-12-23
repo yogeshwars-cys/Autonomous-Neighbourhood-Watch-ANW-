@@ -41,6 +41,14 @@ func main() {
 	world := flag.Bool("world", false, "Milestone 8 / Objective 10: maintain a local knowledge graph (reachability, trust, correlated segments) and log advisories with -picture-interval")
 	reflect := flag.Bool("reflect", false, "Milestone 10 / Objective 12: enable reflection — judge past commitments, measure action efficacy, and report neighbourhood health (best with -plan)")
 	plan := flag.Bool("plan", false, "Milestone 9 / Objective 11: enable planning — turn advisories into bounded, expiring, self-directed commitments (best with -world)")
+	selfHeal := flag.Bool("selfheal", false, "Self-healing layer: tiered liveness, re-admission probation, and uncertainty-weighted influence")
+	explain := flag.Bool("explain", false, "Milestone 11 / Objective 13: enable bitplane traces, decision tree logs, and autoimmunity peer audits")
+
+	tasks := flag.Bool("tasks", false, "Milestone 12: share, claim and carry out tasks")
+	council := flag.Int("council", 0, "Milestone 13: take part in joint plans; the value is the number of agents in the network (0 = off, implies -tasks)")
+	lessons := flag.String("lessons", "", "Milestone 14: learn from past events, 'own' or 'shared' (empty = off)")
+	org := flag.Bool("org", false, "Milestone 15: form communities, elect leaders, adapt roles (implies -tasks)")
+	guard := flag.String("guard", "", "Milestone 16: sign and check heartbeats with the key in this file, created on first use (every agent needs it, or none)")
 
 	flag.Parse()
 
@@ -101,6 +109,15 @@ func main() {
 		log.Printf("[%s] networking enabled: listening on %s, peers=%v", *id, *listen, peerList)
 	}
 
+	if *selfHeal {
+		a.WithSelfHealing()
+		log.Printf("[%s] self-healing layer enabled (tiered liveness, probation, uncertainty-weighted cooperation)", *id)
+	}
+	if *explain {
+		a.WithExplainability()
+		log.Printf("[%s] explainability enabled (Objective 13: bitplane trace slices, tree logs, autoimmunity audit)", *id)
+	}
+
 	// Milestone 8 is attached AFTER networking on purpose: the graph
 	// itself works either way (see WithWorldModel), but warning about the
 	// combination that produces an empty graph is worth more than the
@@ -134,6 +151,30 @@ func main() {
 		} else {
 			log.Printf("[%s] planner enabled (Objective 11: goal generation, action selection, replanning)", *id)
 		}
+	}
+
+	if *tasks || *council > 0 || *org {
+		a.WithTasks(agent.CapProbe, 1, nil)
+	}
+	if *council > 0 {
+		a.WithCouncil(*council)
+	}
+	switch *lessons {
+	case "":
+	case "own", "shared":
+		a.WithLessons(*lessons == "shared")
+	default:
+		log.Fatalf("-lessons must be 'own' or 'shared', not %q", *lessons)
+	}
+	if *org {
+		a.WithOrganization()
+	}
+	if *guard != "" {
+		key, err := agent.LoadIdentity(*guard)
+		if err != nil {
+			log.Fatal(err)
+		}
+		a.WithGuard(key, nil)
 	}
 
 	a.Run(ctx)

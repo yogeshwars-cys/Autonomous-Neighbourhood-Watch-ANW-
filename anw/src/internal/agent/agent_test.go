@@ -92,3 +92,19 @@ func TestHistoryIsBounded(t *testing.T) {
 		t.Errorf("expected history capped at %d, got %d", historyLimit, len(s.History))
 	}
 }
+
+func TestSustainedStepShiftNotAbsorbedByBaseline(t *testing.T) {
+	s := &State{ID: "test"}
+	for i := 0; i < 20; i++ {
+		s.Observe(obsAt(10.0, i))
+	}
+	// Sustained +8 step shift (18.0) for 40 ticks must stay in ALERT
+	// rather than being absorbed into Baseline.
+	for i := 20; i < 60; i++ {
+		s.Observe(obsAt(18.0, i))
+	}
+	if s.Status != StatusAlert {
+		t.Fatalf("expected StatusAlert after 40 ticks of +8 step shift, got %s (danger=%.3f baseline=%.3f)",
+			s.Status, s.DangerScore, s.Baseline)
+	}
+}
